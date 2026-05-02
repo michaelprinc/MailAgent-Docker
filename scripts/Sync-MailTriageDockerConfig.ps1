@@ -45,7 +45,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $moduleRoot = Split-Path -Parent $PSScriptRoot
-$repoRoot = Resolve-Path (Join-Path $moduleRoot '..')
+$repoRoot = $moduleRoot
+while ($repoRoot -and -not (Test-Path -LiteralPath (Join-Path $repoRoot '.github\scripts\Common-Functions.ps1'))) {
+    $parent = Split-Path -Parent $repoRoot
+    if ($parent -eq $repoRoot) {
+        break
+    }
+    $repoRoot = $parent
+}
 
 . (Join-Path $repoRoot '.github\scripts\Common-Functions.ps1')
 
@@ -176,6 +183,7 @@ try {
     $resolvedPort = Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_PORT' -DotEnv $dotEnv -DefaultValue '8742'
     $resolvedLogLevel = Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_LOG_LEVEL' -DotEnv $dotEnv -DefaultValue 'INFO'
     $resolvedTelegramEnabled = ConvertTo-MailTriageBoolString -Value (ConvertTo-MailTriageBool -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_TELEGRAM_ENABLED' -DotEnv $dotEnv -DefaultValue 'false'))
+    $resolvedDiscordEnabled = ConvertTo-MailTriageBoolString -Value (ConvertTo-MailTriageBool -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_ENABLED' -DotEnv $dotEnv -DefaultValue 'false'))
 
     $activeProvider = switch ($resolvedModelMode) {
         'Codex' { 'openai-codex' }
@@ -246,6 +254,10 @@ integrations:
     enabled: $resolvedTelegramEnabled
     bot_token: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_TELEGRAM_BOT_TOKEN' -DotEnv $dotEnv))"
     chat_id: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_TELEGRAM_CHAT_ID' -DotEnv $dotEnv))"
+  discord:
+    enabled: $resolvedDiscordEnabled
+    webhook_url: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_WEBHOOK_URL' -DotEnv $dotEnv))"
+    username: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_USERNAME' -DotEnv $dotEnv -DefaultValue 'Mail Triage Agent'))"
   tasks:
     provider: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_TASK_PROVIDER' -DotEnv $dotEnv -DefaultValue 'ticktick'))"
     api_base_url: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_TASK_API_BASE_URL' -DotEnv $dotEnv))"

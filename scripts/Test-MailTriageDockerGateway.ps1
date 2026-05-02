@@ -13,14 +13,24 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [int]$LogTail = 200
+    [int]$LogTail = 200,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SendDiscordTest
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $moduleRoot = Split-Path -Parent $PSScriptRoot
-$repoRoot = Resolve-Path (Join-Path $moduleRoot '..')
+$repoRoot = $moduleRoot
+while ($repoRoot -and -not (Test-Path -LiteralPath (Join-Path $repoRoot '.github\scripts\Common-Functions.ps1'))) {
+    $parent = Split-Path -Parent $repoRoot
+    if ($parent -eq $repoRoot) {
+        break
+    }
+    $repoRoot = $parent
+}
 
 . (Join-Path $repoRoot '.github\scripts\Common-Functions.ps1')
 
@@ -112,6 +122,21 @@ try {
         throw 'Config summary does not expose the expected routing agent metadata.'
     }
 
+    $discordTestSent = $false
+    if ($SendDiscordTest) {
+        $discordResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/notifications/discord/test" -Method Post -TimeoutSec 20 -UseBasicParsing
+        if ($discordResponse.StatusCode -ne 200) {
+            throw "Discord test endpoint returned status code $($discordResponse.StatusCode)."
+        }
+
+        $discordPayload = $discordResponse.Content | ConvertFrom-Json
+        if ($discordPayload.status -ne 'sent') {
+            throw 'Discord test endpoint did not confirm sent status.'
+        }
+
+        $discordTestSent = $true
+    }
+
     $logOutput = & docker @baseArgs 'logs' '--tail' $LogTail 'mail-triage-gateway'
     if ($LASTEXITCODE -ne 0) {
         throw "docker compose logs failed with exit code $LASTEXITCODE"
@@ -130,6 +155,7 @@ try {
         RunningServices = @($runningServices)
         Port = $port
         ModelMode = $configSummary.model_mode
+        DiscordTestSent = $discordTestSent
         TracebackDetected = $hasTraceback
     }
 
@@ -137,6 +163,7 @@ try {
         RunningServices = $runningServices
         Port = $port
         ModelMode = $configSummary.model_mode
+        DiscordTestSent = $discordTestSent
         TracebackDetected = $hasTraceback
     }
 } catch {

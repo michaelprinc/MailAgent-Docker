@@ -39,7 +39,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $moduleRoot = Split-Path -Parent $PSScriptRoot
-$repoRoot = Resolve-Path (Join-Path $moduleRoot '..')
+$repoRoot = $moduleRoot
+while ($repoRoot -and -not (Test-Path -LiteralPath (Join-Path $repoRoot '.github\scripts\Common-Functions.ps1'))) {
+    $parent = Split-Path -Parent $repoRoot
+    if ($parent -eq $repoRoot) {
+        break
+    }
+    $repoRoot = $parent
+}
 
 . (Join-Path $repoRoot '.github\scripts\Common-Functions.ps1')
 

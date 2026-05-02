@@ -1,6 +1,6 @@
 # Mail Triage Docker Runtime
 
-Tento modul pripravuje samostatny Docker runtime pro AI agenta, ktery tridi prichozi Gmail zpravy, vyhodnocuje jejich prioritu, routuje je na specializovane agenty a pripravuje akce jako koncept odpovedi, Telegram souhrn, task nebo zalogovani do Google Sheets.
+Tento modul pripravuje samostatny Docker runtime pro AI agenta, ktery tridi prichozi Gmail zpravy, vyhodnocuje jejich prioritu, routuje je na specializovane agenty a pripravuje akce jako koncept odpovedi, Discord/Telegram souhrn, task nebo zalogovani do Google Sheets.
 
 MVP v tomto repozitari zamerne resi pripraveny runtime scaffold:
 
@@ -26,7 +26,8 @@ MVP v tomto repozitari zamerne resi pripraveny runtime scaffold:
    - Gmail OAuth hodnoty: `MAIL_TRIAGE_GMAIL_CLIENT_ID`, `MAIL_TRIAGE_GMAIL_CLIENT_SECRET`, `MAIL_TRIAGE_GMAIL_REFRESH_TOKEN`
    - Google Sheets: `MAIL_TRIAGE_GOOGLE_SHEETS_*`
    - OpenAI a Gemini: `MAIL_TRIAGE_OPENAI_API_KEY`, `MAIL_TRIAGE_GEMINI_API_KEY`
-   - Telegram: `MAIL_TRIAGE_TELEGRAM_*`
+   - Discord webhook: `MAIL_TRIAGE_DISCORD_ENABLED`, `MAIL_TRIAGE_DISCORD_WEBHOOK_URL`, `MAIL_TRIAGE_DISCORD_USERNAME`
+   - Telegram, pokud ho chcete paralelne pouzit: `MAIL_TRIAGE_TELEGRAM_*`
    - Task provider: `MAIL_TRIAGE_TASK_*`
 3. Pokud chcete pouzit lokalni Gemma 4, ponechte nebo upravte:
    - `MAIL_TRIAGE_AGENT_MODEL_MODE=Local`
@@ -59,6 +60,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts
 powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -Verbose
 ```
 
+   Volitelne otestujte i odeslani jedne zpravy na nakonfigurovany Discord webhook:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -SendDiscordTest -Verbose
+```
+
 5. Otevrete kontrolni endpointy:
 
 ```text
@@ -84,4 +91,4 @@ http://localhost:8742/workflow
 
 ## Poznamka k MVP
 
-Aktualni runtime jeste neposila realne pozadavky na Gmail, Google Sheets, Telegram ani task provider. Misto toho pripravi konfigurovany skeleton, health checky a strukturu workflow, aby slo dalsi implementaci delat iterativne bez míchání secrets, Docker runtime a business logiky.
+Aktualni runtime jeste neposila realne pozadavky na Gmail, Google Sheets, Telegram ani task provider. Discord ma pouze explicitni testovaci webhook endpoint pro smoke test notifikaci. Zbytek integraci pripravi konfigurovany skeleton, health checky a strukturu workflow, aby slo dalsi implementaci delat iterativne bez michani secrets, Docker runtime a business logiky.

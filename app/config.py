@@ -60,6 +60,7 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
     gmail = integrations.get("gmail", {})
     sheets = integrations.get("google_sheets", {})
     telegram = integrations.get("telegram", {})
+    discord = integrations.get("discord", {})
     tasks = integrations.get("tasks", {})
 
     gmail_ready = all(
@@ -80,6 +81,8 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
         _has_value(telegram.get(key))
         for key in ("bot_token", "chat_id")
     )
+    discord_enabled = bool(discord.get("enabled", False))
+    discord_ready = discord_enabled and _has_value(discord.get("webhook_url"))
     tasks_ready = all(_has_value(tasks.get(key)) for key in ("api_token", "project_id"))
 
     local_gemma = models.get("local_gemma", {})
@@ -102,6 +105,8 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
             "google_sheets_ready": sheets_ready,
             "telegram_enabled": telegram_enabled,
             "telegram_ready": telegram_ready,
+            "discord_enabled": discord_enabled,
+            "discord_ready": discord_ready,
             "tasks_ready": tasks_ready,
         },
         "routing": {
