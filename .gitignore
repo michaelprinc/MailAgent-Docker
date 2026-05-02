@@ -1,0 +1,5 @@
+.env
+runtime/*.env
+runtime/bootstrap/
+!runtime/.gitkeep
+scripts/*.bak-*

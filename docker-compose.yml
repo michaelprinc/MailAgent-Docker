@@ -1,0 +1,36 @@
+services:
+  mail-triage-gateway:
+    image: ${MAIL_TRIAGE_IMAGE_NAME}
+    build:
+      context: ..
+      dockerfile: mail-triage-docker/Dockerfile
+    container_name: ${MAIL_TRIAGE_CONTAINER_NAME}
+    user: "10001:10001"
+    working_dir: /app
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    env_file:
+      - ${MAIL_TRIAGE_RUNTIME_ENV_FILE}
+    ports:
+      - "${MAIL_TRIAGE_PORT}:${MAIL_TRIAGE_PORT}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./:/workspace/mail-triage-docker:ro
+    command:
+      - sh
+      - -lc
+      - uvicorn main:app --host 0.0.0.0 --port "${MAIL_TRIAGE_PORT}"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python -c "from urllib.request import urlopen; import os, sys; port = os.environ.get('MAIL_TRIAGE_PORT', '8742'); sys.exit(0 if urlopen(f'http://127.0.0.1:{port}/healthz').status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

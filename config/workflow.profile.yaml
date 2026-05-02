@@ -1,0 +1,72 @@
+version: 1
+name: gmail-triage-agent
+description: >-
+  Workflow profil pro Gmail triage agenta. Definuje pipeline od prichoziho
+  emailu pres klasifikaci urgence az po vytvoreni akci a oznaceni zpravy.
+
+workflow:
+  input:
+    steps:
+      - id: gmail.new_email
+        title: Gmail Trigger (novy.email)
+        purpose: Sleduje prichozi emaily a spousti pipeline.
+      - id: normalizuje.email
+        title: Normalizace
+        purpose: Cisti text emailu a pripravuje ho pro AI zpracovani.
+      - id: nacte.urgence
+        title: Kontext z tabulek
+        purpose: Nacita urgentni pravidla z Google Sheets.
+      - id: sjednoti.vystup.urge
+        title: Sjednoceni vystupu
+        purpose: Spojuje email a pravidla do jednoho datoveho balicku.
+  classification:
+    steps:
+      - id: transformuje.urgence.na.prompt
+        title: Transformace na prompt
+        purpose: Vlozi vstup do prompt sablony pro AI klasifikator.
+      - id: vyhodnoti.urgence
+        title: Klasifikator urgence
+        purpose: Vyuziva Gemini a OpenAI s fallback logikou.
+  routing:
+    default_agent: other
+    agents:
+      - id: urgent
+        title: agent.urgent
+        purpose: Kriticke emaily vyzadujici okamzitou akci.
+      - id: semi-urgent
+        title: agent.semi-urgent
+        purpose: Dulezite emaily se stredni prioritou.
+      - id: other
+        title: agent.other
+        purpose: Bezna agenda a pratele.
+  execution:
+    tools:
+      - id: google_sheets.questions_answers
+        title: Zdroje znalosti
+        purpose: Dotahuje FAQ a odpovedni sablony z Google Sheets.
+      - id: gmail.create_draft
+        title: Vytvoreni konceptu
+        purpose: Zaklada koncept odpovedi v Gmailu.
+      - id: telegram.summary
+        title: Telegram souhrn
+        purpose: Posila operatorovi souhrn nebo urgentni upozorneni.
+      - id: task.create
+        title: Ulohovnik
+        purpose: Vytvari ulohu v TickTick nebo Todoist.
+      - id: google_sheets.log_exchange
+        title: Logovani do tabulek
+        purpose: Uklada vstupy a vystupy pro dalsi ladeni systemu.
+  completion:
+    steps:
+      - id: gmail.add_label
+        title: Add label to message
+        purpose: Oznaci email podle vysledku zpracovani.
+
+labels:
+  processed: Zpracovano AI
+  action_required: Vyžaduje akci
+  urgent: Urgentni
+
+notes:
+  - Lokalni Gemma 4 ma fungovat pres OpenAI-compatible endpoint.
+  - Gmail, Sheets, Telegram a task provider zustavaji v MVP na urovni pripravene konfigurace.
