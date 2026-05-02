@@ -16,7 +16,10 @@ param(
     [int]$LogTail = 200,
 
     [Parameter(Mandatory = $false)]
-    [switch]$SendDiscordTest
+    [switch]$SendDiscordTest,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$TestLocalModel
 )
 
 Set-StrictMode -Version Latest
@@ -137,6 +140,21 @@ try {
         $discordTestSent = $true
     }
 
+    $localModelTested = $false
+    if ($TestLocalModel) {
+        $modelResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/models/local/test" -Method Post -TimeoutSec 90 -UseBasicParsing
+        if ($modelResponse.StatusCode -ne 200) {
+            throw "Local model test endpoint returned status code $($modelResponse.StatusCode)."
+        }
+
+        $modelPayload = $modelResponse.Content | ConvertFrom-Json
+        if ($modelPayload.status -ne 'ok') {
+            throw 'Local model test endpoint did not return ok status.'
+        }
+
+        $localModelTested = $true
+    }
+
     $logOutput = & docker @baseArgs 'logs' '--tail' $LogTail 'mail-triage-gateway'
     if ($LASTEXITCODE -ne 0) {
         throw "docker compose logs failed with exit code $LASTEXITCODE"
@@ -156,6 +174,7 @@ try {
         Port = $port
         ModelMode = $configSummary.model_mode
         DiscordTestSent = $discordTestSent
+        LocalModelTested = $localModelTested
         TracebackDetected = $hasTraceback
     }
 
@@ -164,6 +183,7 @@ try {
         Port = $port
         ModelMode = $configSummary.model_mode
         DiscordTestSent = $discordTestSent
+        LocalModelTested = $localModelTested
         TracebackDetected = $hasTraceback
     }
 } catch {

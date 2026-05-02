@@ -66,12 +66,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts
 powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -SendDiscordTest -Verbose
 ```
 
+   Volitelne otestujte i lokalni OpenAI-compatible model endpoint:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestLocalModel -Verbose
+```
+
 5. Otevrete kontrolni endpointy:
 
 ```text
 http://localhost:8742/healthz
 http://localhost:8742/config-summary
 http://localhost:8742/workflow
+http://localhost:8742/models/local/test
 ```
 
 ## Model modes
