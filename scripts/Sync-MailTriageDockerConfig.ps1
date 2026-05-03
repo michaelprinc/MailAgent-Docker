@@ -238,6 +238,7 @@ integrations:
       client_id: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_CLIENT_ID' -DotEnv $dotEnv))"
       client_secret: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_CLIENT_SECRET' -DotEnv $dotEnv))"
       refresh_token: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_REFRESH_TOKEN' -DotEnv $dotEnv))"
+    test_query: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_TEST_QUERY' -DotEnv $dotEnv -DefaultValue 'subject:""Mail triage test"" newer_than:7d'))"
     labels:
       processed: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_LABEL_PROCESSED' -DotEnv $dotEnv -DefaultValue 'Zpracovano AI'))"
       action_required: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_LABEL_ACTION' -DotEnv $dotEnv -DefaultValue 'Vyžaduje akci'))"

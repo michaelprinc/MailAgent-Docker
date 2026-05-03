@@ -19,7 +19,13 @@ param(
     [switch]$SendDiscordTest,
 
     [Parameter(Mandatory = $false)]
-    [switch]$TestLocalModel
+    [switch]$TestLocalModel,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$TestGmail,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$TestEmailTriage
 )
 
 Set-StrictMode -Version Latest
@@ -155,6 +161,38 @@ try {
         $localModelTested = $true
     }
 
+    $gmailTested = $false
+    if ($TestGmail) {
+        $gmailResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/integrations/gmail/test" -TimeoutSec 60 -UseBasicParsing
+        if ($gmailResponse.StatusCode -ne 200) {
+            throw "Gmail test endpoint returned status code $($gmailResponse.StatusCode)."
+        }
+
+        $gmailPayload = $gmailResponse.Content | ConvertFrom-Json
+        if ($gmailPayload.status -ne 'ok') {
+            throw 'Gmail test endpoint did not return ok status.'
+        }
+
+        $gmailTested = $true
+    }
+
+    $emailTriageTested = $false
+    $emailTriageDiscordSent = $false
+    if ($TestEmailTriage) {
+        $triageResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/gmail/test-email" -Method Post -TimeoutSec 120 -UseBasicParsing
+        if ($triageResponse.StatusCode -ne 200) {
+            throw "Email triage test endpoint returned status code $($triageResponse.StatusCode)."
+        }
+
+        $triagePayload = $triageResponse.Content | ConvertFrom-Json
+        if ($triagePayload.status -ne 'processed') {
+            throw "Email triage test endpoint returned status '$($triagePayload.status)'."
+        }
+
+        $emailTriageTested = $true
+        $emailTriageDiscordSent = [bool]$triagePayload.discord_sent
+    }
+
     $logOutput = & docker @baseArgs 'logs' '--tail' $LogTail 'mail-triage-gateway'
     if ($LASTEXITCODE -ne 0) {
         throw "docker compose logs failed with exit code $LASTEXITCODE"
@@ -175,6 +213,9 @@ try {
         ModelMode = $configSummary.model_mode
         DiscordTestSent = $discordTestSent
         LocalModelTested = $localModelTested
+        GmailTested = $gmailTested
+        EmailTriageTested = $emailTriageTested
+        EmailTriageDiscordSent = $emailTriageDiscordSent
         TracebackDetected = $hasTraceback
     }
 
@@ -184,6 +225,9 @@ try {
         ModelMode = $configSummary.model_mode
         DiscordTestSent = $discordTestSent
         LocalModelTested = $localModelTested
+        GmailTested = $gmailTested
+        EmailTriageTested = $emailTriageTested
+        EmailTriageDiscordSent = $emailTriageDiscordSent
         TracebackDetected = $hasTraceback
     }
 } catch {

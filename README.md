@@ -72,6 +72,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts
 powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestLocalModel -Verbose
 ```
 
+   Volitelne otestujte Gmail OAuth bez cteni obsahu zprav:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestGmail -Verbose
+```
+
+   Volitelne otestujte omezeny Gmail triage smoke nad `MAIL_TRIAGE_GMAIL_TEST_QUERY`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestEmailTriage -Verbose
+```
+
+   Pro ziskani Gmail refresh tokenu z lokalniho OAuth flow:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Get-GmailOAuthRefreshToken.ps1 -UpdateEnv -Verbose
+```
+
+   Pokud chcete vynutit PowerShell 7, pouzijte `pwsh` misto Windows PowerShellu:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Get-GmailOAuthRefreshToken.ps1 -UpdateEnv -Verbose
+```
+
 5. Otevrete kontrolni endpointy:
 
 ```text
@@ -79,6 +103,8 @@ http://localhost:8742/healthz
 http://localhost:8742/config-summary
 http://localhost:8742/workflow
 http://localhost:8742/models/local/test
+http://localhost:8742/integrations/gmail/test
+http://localhost:8742/triage/gmail/test-email
 ```
 
 ## Model modes
