@@ -45,7 +45,7 @@ workflow:
       - id: google_sheets.questions_answers
         title: Zdroje znalosti
         purpose: Dotahuje FAQ a odpovedni sablony z Google Sheets.
-      - id: gmail.create_draft
+      - id: draft.prepare_contract
         title: Vytvoreni draft kontraktu
         purpose: Pripravuje approval-ready draft odpovedi v JSON kontraktu.
       - id: telegram.summary
@@ -59,9 +59,9 @@ workflow:
         purpose: Uklada vstupy a vystupy pro dalsi ladeni systemu.
   completion:
     steps:
-      - id: gmail.add_label
-        title: Add label to message
-        purpose: Oznaci email az po explicitnim schvaleni nebo uzavreni review kroku.
+      - id: review.close_case
+        title: Uzavreni review kroku
+        purpose: Uzavira review flow a teprve potom umozni navazujici mutace mimo MVP runtime.
 
 labels:
   processed: Zpracovano AI

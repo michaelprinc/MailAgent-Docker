@@ -25,7 +25,10 @@ param(
     [switch]$TestGmail,
 
     [Parameter(Mandatory = $false)]
-    [switch]$TestEmailTriage
+    [switch]$TestEmailTriage,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$TestFeedbackUpdate
 )
 
 Set-StrictMode -Version Latest
@@ -194,6 +197,7 @@ try {
     $emailTriageDiscordSent = $false
     $emailTriageStatus = ''
     $emailTriageApprovalStatus = ''
+    $feedbackUpdateTested = $false
     if ($TestEmailTriage -and $PSCmdlet.ShouldProcess("http://127.0.0.1:$port/triage/gmail/test-email", 'Run email triage smoke test')) {
         Write-Verbose 'Spoustim email triage smoke test a overuji strukturovany kontrakt.'
         $triageResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/gmail/test-email" -Method Post -TimeoutSec 120 -UseBasicParsing
@@ -202,75 +206,166 @@ try {
         }
 
         $triagePayload = $triageResponse.Content | ConvertFrom-Json
+        if ($triagePayload.status -eq 'no_messages') {
+            Write-Verbose 'Email triage smoke test nenasel zadnou zpravu pro test query; kontrakt nebyl overen nad realnym emailem.'
+            $emailTriageStatus = 'no_messages'
+        }
+
         $allowedStatuses = @('processed', 'needs_data', 'failed')
-        if (-not ($allowedStatuses -contains [string]$triagePayload.status)) {
+        if (($triagePayload.status -ne 'no_messages') -and -not ($allowedStatuses -contains [string]$triagePayload.status)) {
             throw "Email triage test endpoint returned status '$($triagePayload.status)'."
         }
 
-        if ([string]::IsNullOrWhiteSpace([string]$triagePayload.contract_version)) {
-            throw 'Email triage payload does not expose contract_version.'
-        }
-
-        $requiredSections = @('email_metadata', 'analysis', 'action', 'response_draft', 'approval_status')
-        foreach ($section in $requiredSections) {
-            if (-not (Test-ObjectProperty -Object $triagePayload -Name $section)) {
-                throw "Email triage payload is missing section '$section'."
+        if ($triagePayload.status -ne 'no_messages') {
+            if ([string]::IsNullOrWhiteSpace([string]$triagePayload.contract_version)) {
+                throw 'Email triage payload does not expose contract_version.'
             }
-        }
 
-        $requiredSectionFields = @{
-            email_metadata = @('original_message_id', 'sender', 'subject')
-            analysis = @('priority', 'category', 'sentiment', 'summary_cz', 'urgency_score')
-            action = @('type', 'route_to', 'required_approval')
-            response_draft = @('recipient', 'subject_line', 'body_html', 'body_plain', 'tone')
-            approval_status = @('status', 'reviewed_by', 'last_updated')
-        }
-
-        foreach ($section in $requiredSectionFields.Keys) {
-            $sectionValue = $triagePayload.$section
-            foreach ($field in $requiredSectionFields[$section]) {
-                if (-not (Test-ObjectProperty -Object $sectionValue -Name $field)) {
-                    throw "Email triage payload section '$section' is missing field '$field'."
+            $requiredSections = @('email_metadata', 'analysis', 'action', 'response_draft', 'approval_status')
+            foreach ($section in $requiredSections) {
+                if (-not (Test-ObjectProperty -Object $triagePayload -Name $section)) {
+                    throw "Email triage payload is missing section '$section'."
                 }
             }
-        }
 
-        $allowedApprovalStatuses = @('pending', 'needs_data', 'approved', 'rejected', 'failed')
-        if (-not ($allowedApprovalStatuses -contains [string]$triagePayload.approval_status.status)) {
-            throw "Email triage approval status '$($triagePayload.approval_status.status)' is not supported."
-        }
+            $requiredSectionFields = @{
+                email_metadata = @('original_message_id', 'sender', 'subject')
+                analysis = @('priority', 'category', 'sentiment', 'summary_cz', 'urgency_score')
+                action = @('type', 'route_to', 'required_approval')
+                response_draft = @('recipient', 'subject_line', 'body_html', 'body_plain', 'tone')
+                approval_status = @('status', 'reviewed_by', 'last_updated')
+            }
 
-        if ([string]::IsNullOrWhiteSpace([string]$triagePayload.analysis.summary_cz)) {
-            throw 'Email triage payload does not expose analysis.summary_cz.'
-        }
+            foreach ($section in $requiredSectionFields.Keys) {
+                $sectionValue = $triagePayload.$section
+                foreach ($field in $requiredSectionFields[$section]) {
+                    if (-not (Test-ObjectProperty -Object $sectionValue -Name $field)) {
+                        throw "Email triage payload section '$section' is missing field '$field'."
+                    }
+                }
+            }
 
-        $pendingResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/pending" -TimeoutSec 30 -UseBasicParsing
-        if ($pendingResponse.StatusCode -ne 200) {
-            throw "Pending endpoint returned status code $($pendingResponse.StatusCode)."
-        }
+            $allowedApprovalStatuses = @('pending', 'needs_data', 'approved', 'rejected', 'failed')
+            if (-not ($allowedApprovalStatuses -contains [string]$triagePayload.approval_status.status)) {
+                throw "Email triage approval status '$($triagePayload.approval_status.status)' is not supported."
+            }
 
-        $pendingPayload = $pendingResponse.Content | ConvertFrom-Json
-        if (-not (Test-ObjectProperty -Object $pendingPayload -Name 'pending')) {
-            throw 'Pending endpoint response does not expose pending items.'
-        }
+            if ([string]::IsNullOrWhiteSpace([string]$triagePayload.analysis.summary_cz)) {
+                throw 'Email triage payload does not expose analysis.summary_cz.'
+            }
 
-        $matchingPendingItem = $pendingPayload.pending | Where-Object { $_.message_id -eq $triagePayload.message_id } | Select-Object -First 1
-        if (-not $matchingPendingItem) {
-            throw 'Pending endpoint does not expose the processed email triage item.'
-        }
+            $pendingResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/pending" -TimeoutSec 30 -UseBasicParsing
+            if ($pendingResponse.StatusCode -ne 200) {
+                throw "Pending endpoint returned status code $($pendingResponse.StatusCode)."
+            }
 
-        if (-not (Test-ObjectProperty -Object $matchingPendingItem -Name 'approval_status')) {
-            throw 'Pending endpoint item does not expose approval_status.'
-        }
+            $pendingPayload = $pendingResponse.Content | ConvertFrom-Json
+            if (-not (Test-ObjectProperty -Object $pendingPayload -Name 'pending')) {
+                throw 'Pending endpoint response does not expose pending items.'
+            }
 
-        if ([string]::IsNullOrWhiteSpace([string]$matchingPendingItem.summary_cz)) {
-            throw 'Pending endpoint item does not expose summary_cz.'
-        }
+            $matchingPendingItem = $pendingPayload.pending | Where-Object { $_.message_id -eq $triagePayload.message_id } | Select-Object -First 1
+            if (-not $matchingPendingItem) {
+                throw 'Pending endpoint does not expose the processed email triage item.'
+            }
 
-        $emailTriageTested = $true
-        $emailTriageDiscordSent = [bool]$triagePayload.discord_sent
-        $emailTriageStatus = [string]$triagePayload.status
-        $emailTriageApprovalStatus = [string]$triagePayload.approval_status.status
+            if (-not (Test-ObjectProperty -Object $matchingPendingItem -Name 'approval_status')) {
+                throw 'Pending endpoint item does not expose approval_status.'
+            }
+
+            if ([string]::IsNullOrWhiteSpace([string]$matchingPendingItem.summary_cz)) {
+                throw 'Pending endpoint item does not expose summary_cz.'
+            }
+
+            $emailTriageTested = $true
+            $emailTriageDiscordSent = [bool]$triagePayload.discord_sent
+            $emailTriageStatus = [string]$triagePayload.status
+            $emailTriageApprovalStatus = [string]$triagePayload.approval_status.status
+
+            if ($TestFeedbackUpdate) {
+                Write-Verbose 'Overuji feedback schema a update flow nad zpracovanou polozkou.'
+                $feedbackUri = "http://127.0.0.1:$port/triage/feedback/$($triagePayload.message_id)"
+
+                if (-not $PSCmdlet.ShouldProcess($feedbackUri, 'Run mutating feedback smoke test')) {
+                    throw 'Feedback smoke test requires confirmation because it mutates runtime backups and instructions.'
+                }
+
+                try {
+                    Invoke-WebRequest -Uri $feedbackUri -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 30 -UseBasicParsing | Out-Null
+                    throw 'Invalid feedback payload unexpectedly succeeded.'
+                } catch {
+                    $statusCode = $null
+                    if ($_.Exception.PSObject.Properties.Name -contains 'Response' -and $null -ne $_.Exception.Response) {
+                        $statusCode = [int]$_.Exception.Response.StatusCode
+                    }
+
+                    if ($statusCode -ne 422) {
+                        throw
+                    }
+                }
+
+                $correctedCategory = [string]$triagePayload.analysis.category
+                if ([string]::IsNullOrWhiteSpace($correctedCategory)) {
+                    $correctedCategory = 'relevant_other'
+                }
+
+                $feedbackPayload = @{
+                    contract_version = '1.0'
+                    decision = 'revise_draft'
+                    corrected_category = $correctedCategory
+                    operator_notes = 'Smoke test: uprav draft a uloz feedback do backupu.'
+                    reviewed_by = 'smoke-test'
+                    draft_edits = @{
+                        subject_line = 'Re: Mail triage test - smoke update'
+                        body_plain = "Dobry den,`n`nprosim doplnte konkretni dalsi krok a termin.`n`nS pozdravem,`nAsistent"
+                        tone = 'profesionalni'
+                    }
+                } | ConvertTo-Json -Depth 6
+
+                $feedbackResponse = Invoke-WebRequest -Uri $feedbackUri -Method Post -ContentType 'application/json' -Body $feedbackPayload -TimeoutSec 30 -UseBasicParsing
+                if ($feedbackResponse.StatusCode -ne 200) {
+                    throw "Feedback endpoint returned status code $($feedbackResponse.StatusCode)."
+                }
+
+                $feedbackResult = $feedbackResponse.Content | ConvertFrom-Json
+                if ($feedbackResult.status -ne 'recorded') {
+                    throw 'Feedback endpoint did not confirm recorded status.'
+                }
+
+                if ([string]$feedbackResult.approval_status.status -ne 'pending') {
+                    throw "Feedback update returned unexpected approval status '$($feedbackResult.approval_status.status)'."
+                }
+
+                if ([string]$feedbackResult.response_draft.subject_line -ne 'Re: Mail triage test - smoke update') {
+                    throw 'Feedback update did not persist the edited draft subject.'
+                }
+
+                $pendingAfterFeedbackResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/pending" -TimeoutSec 30 -UseBasicParsing
+                if ($pendingAfterFeedbackResponse.StatusCode -ne 200) {
+                    throw "Pending endpoint after feedback returned status code $($pendingAfterFeedbackResponse.StatusCode)."
+                }
+
+                $pendingAfterFeedback = $pendingAfterFeedbackResponse.Content | ConvertFrom-Json
+                $updatedPendingItem = $pendingAfterFeedback.pending | Where-Object { $_.message_id -eq $triagePayload.message_id } | Select-Object -First 1
+                if (-not $updatedPendingItem) {
+                    throw 'Pending endpoint does not expose the feedback-updated item.'
+                }
+
+                if ([string]$updatedPendingItem.draft_subject -ne 'Re: Mail triage test - smoke update') {
+                    throw 'Pending endpoint does not expose the updated draft subject.'
+                }
+
+                if (-not (Test-ObjectProperty -Object $updatedPendingItem -Name 'latest_feedback')) {
+                    throw 'Pending endpoint item does not expose latest_feedback metadata.'
+                }
+
+                if ([string]$updatedPendingItem.latest_feedback.decision -ne 'revise_draft') {
+                    throw 'Pending endpoint latest_feedback does not expose the expected decision.'
+                }
+
+                $feedbackUpdateTested = $true
+            }
+        }
     }
 
     $logOutput = & docker @baseArgs 'logs' '--tail' $LogTail 'mail-triage-gateway'
@@ -298,6 +393,7 @@ try {
         EmailTriageDiscordSent = $emailTriageDiscordSent
         EmailTriageStatus = $emailTriageStatus
         EmailTriageApprovalStatus = $emailTriageApprovalStatus
+        FeedbackUpdateTested = $feedbackUpdateTested
         TracebackDetected = $hasTraceback
     }
 
@@ -312,6 +408,7 @@ try {
         EmailTriageDiscordSent = $emailTriageDiscordSent
         EmailTriageStatus = $emailTriageStatus
         EmailTriageApprovalStatus = $emailTriageApprovalStatus
+        FeedbackUpdateTested = $feedbackUpdateTested
         TracebackDetected = $hasTraceback
     }
 } catch {

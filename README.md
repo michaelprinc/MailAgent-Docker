@@ -33,6 +33,9 @@ Automaticke zpracovani se ridi temito hodnotami v `.env`:
 
 Runtime uklada lokalni stav zpracovanych Gmail message ID do
 `runtime/state/processed-mail.json`, aby zpravy nezpracovaval opakovane.
+Vedle finalne zpracovanych message ID si drzi i kratkodobe rezervace
+`in_progress`, aby se stejna zprava nezpracovala dvakrat pri soubehu
+background workeru a manualniho triggeru `process-once`.
 Emaily a navrhy odpovedi uklada do `runtime/backups/`. Zpetna vazba operatora
 se uklada do `runtime/feedback/` a prubezne se pripisuje do
 `runtime/instructions/profile.md`.
@@ -103,7 +106,43 @@ Priklad payloadu:
 `GET /triage/pending` vraci zkraceny operator-ready prehled nad backupy. Kazda
 polozka nese `status`, `summary_cz`, `route_to`, `approval_status` a
 `draft_subject`, aby slo rychle rozhodnout, co schvalit, upravit nebo vratit k
-doplneni dat.
+doplneni dat. Pokud uz operator reagoval, pending item navic vraci
+`latest_feedback` se souhrnem posledniho rozhodnuti.
+
+## Feedback schema a update flow
+
+`POST /triage/feedback/{message_id}` uz neprijima libovolny JSON. Ocekava
+stabilni feedback kontrakt:
+
+```json
+{
+   "contract_version": "1.0",
+   "decision": "revise_draft",
+   "corrected_category": "relevant_other",
+   "operator_notes": "Uprav ton a dopln dalsi krok.",
+   "reviewed_by": "operator",
+   "draft_edits": {
+      "subject_line": "Re: Mail triage test - upraveno",
+      "body_plain": "Dobry den...",
+      "tone": "profesionalni"
+   }
+}
+```
+
+Pravidla:
+
+- `decision` musi byt `approved`, `rejected`, `needs_data` nebo `revise_draft`
+- `corrected_category` musi odpovidat podporovanym triage kategoriim
+- `operator_notes` jsou povinne
+- `draft_edits` jsou povinne jako objekt; pri `revise_draft` musi obsahovat
+   aspon jednu neprazdnou editaci
+
+Pri validnim feedbacku runtime:
+
+- ulozi feedback JSON do `runtime/feedback/`
+- dopise feedback do `runtime/instructions/profile.md`
+- aktualizuje nejnovejsi backup dane zpravy o `latest_feedback`, `approval_status`
+   a pripadne upraveny `response_draft`
 
 Approval workflow zustava bezpecny: runtime stale nic neodesila. Draft je jen
 pripraven pro dalsi vrstvu, napr. Discord bot nebo web UI, ktera muze nabidnout
@@ -172,6 +211,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestEmailTriage -Verbose
+```
+
+   Volitelny feedback roundtrip test je mutacni: zapisuje feedback do
+   `runtime/feedback/`, aktualizuje posledni backup dane zpravy a doplnuje
+   `runtime/instructions/profile.md`. Pouzivejte ho jen nad testovacim emailem:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestEmailTriage -TestFeedbackUpdate -Verbose -Confirm
 ```
 
    Manualne spustte jeden autoprocessing cyklus:

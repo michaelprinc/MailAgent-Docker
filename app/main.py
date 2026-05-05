@@ -8,12 +8,13 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from fastapi import Body, FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from config import ConfigLoadError, build_summary, load_runtime_bundle
 
@@ -26,18 +27,63 @@ app = FastAPI(
 
 _worker_started = False
 _worker_lock = threading.Lock()
+_processed_state_lock = threading.Lock()
 
 _CONTRACT_VERSION = "2.0"
 _ALLOWED_CATEGORIES = {"job_offer", "relevant_other", "commercial", "update", "unknown"}
 _ALLOWED_ROUTE_AGENTS = {"urgent", "semi-urgent", "other"}
 _ALLOWED_PROCESSING_STATUSES = {"processed", "needs_data", "failed"}
 _ALLOWED_APPROVAL_STATUSES = {"pending", "needs_data", "approved", "rejected", "failed"}
+_ALLOWED_FEEDBACK_DECISIONS = {"approved", "rejected", "needs_data", "revise_draft"}
+_RESERVATION_TTL_SECONDS = 900
 _ROUTE_TO_BY_AGENT = {
     "urgent": "urgent_agent",
     "semi-urgent": "semi_urgent_agent",
     "other": "other_agent",
 }
 _AGENT_BY_ROUTE_TO = {value: key for key, value in _ROUTE_TO_BY_AGENT.items()}
+
+
+class FeedbackDraftEdits(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    recipient: str | None = Field(default=None, max_length=320)
+    subject_line: str | None = Field(default=None, max_length=255)
+    body_html: str | None = Field(default=None, max_length=40000)
+    body_plain: str | None = Field(default=None, max_length=20000)
+    tone: str | None = Field(default=None, max_length=120)
+
+    def non_empty_values(self) -> dict[str, str]:
+        values = self.model_dump()
+        return {
+            key: value.strip()
+            for key, value in values.items()
+            if isinstance(value, str) and value.strip()
+        }
+
+
+class FeedbackPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    contract_version: str = Field(default="1.0", max_length=16)
+    decision: Literal["approved", "rejected", "needs_data", "revise_draft"]
+    corrected_category: Literal["job_offer", "relevant_other", "commercial", "update", "unknown"]
+    operator_notes: str = Field(min_length=3, max_length=4000)
+    draft_edits: FeedbackDraftEdits
+    reviewed_by: str | None = Field(default=None, max_length=120)
+
+    @model_validator(mode="after")
+    def validate_payload(self) -> "FeedbackPayload":
+        if self.contract_version != "1.0":
+            raise ValueError("feedback contract_version must be '1.0'.")
+
+        if not isinstance(self.reviewed_by, str) or not self.reviewed_by.strip():
+            raise ValueError("reviewed_by is required for operator feedback.")
+
+        if self.decision == "revise_draft" and not self.draft_edits.non_empty_values():
+            raise ValueError("draft_edits must contain at least one non-empty field when decision is revise_draft.")
+
+        return self
 
 
 def _load_bundle_or_raise() -> dict:
@@ -193,17 +239,85 @@ def _automation_config(runtime: dict) -> dict:
 
 def _processed_state(runtime: dict) -> dict:
     state_file = Path(str(_automation_config(runtime).get("state_file", "/workspace/mail-triage-docker/runtime/state/processed-mail.json")))
-    state = _read_json_file(state_file, {"messages": {}})
+    state = _read_json_file(state_file, {"messages": {}, "in_progress": {}})
     if not isinstance(state, dict):
-        state = {"messages": {}}
+        state = {"messages": {}, "in_progress": {}}
     if not isinstance(state.get("messages"), dict):
         state["messages"] = {}
+    if not isinstance(state.get("in_progress"), dict):
+        state["in_progress"] = {}
     return state
 
 
 def _save_processed_state(runtime: dict, state: dict) -> None:
     state_file = Path(str(_automation_config(runtime).get("state_file", "/workspace/mail-triage-docker/runtime/state/processed-mail.json")))
     _write_json_file(state_file, state)
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _prune_stale_claims(state: dict, reservation_ttl_seconds: int = _RESERVATION_TTL_SECONDS) -> bool:
+    changed = False
+    now = datetime.now(timezone.utc)
+    in_progress = state.get("in_progress", {})
+    for message_id, metadata in list(in_progress.items()):
+        claimed_at = _parse_utc_timestamp(metadata.get("claimed_at") if isinstance(metadata, dict) else None)
+        if claimed_at is None or (now - claimed_at).total_seconds() > reservation_ttl_seconds:
+            in_progress.pop(message_id, None)
+            changed = True
+    return changed
+
+
+def _claim_message_processing(runtime: dict, message_id: str, source: str) -> tuple[bool, str]:
+    with _processed_state_lock:
+        state = _processed_state(runtime)
+        changed = _prune_stale_claims(state)
+
+        if message_id in state["messages"]:
+            if changed:
+                _save_processed_state(runtime, state)
+            return False, "already_processed"
+
+        if message_id in state["in_progress"]:
+            if changed:
+                _save_processed_state(runtime, state)
+            return False, "already_reserved"
+
+        state["in_progress"][message_id] = {
+            "claimed_at": _utc_now(),
+            "source": source,
+        }
+        _save_processed_state(runtime, state)
+        return True, "claimed"
+
+
+def _mark_message_processed(runtime: dict, message_id: str, result: dict) -> None:
+    with _processed_state_lock:
+        state = _processed_state(runtime)
+        _prune_stale_claims(state)
+        state["in_progress"].pop(message_id, None)
+        state["messages"][message_id] = {
+            "processed_at": _utc_now(),
+            "category": result.get("category"),
+            "subject": result.get("subject"),
+            "backup_path": result.get("backup_path"),
+        }
+        _save_processed_state(runtime, state)
+
+
+def _release_message_claim(runtime: dict, message_id: str) -> None:
+    with _processed_state_lock:
+        state = _processed_state(runtime)
+        if message_id in state.get("in_progress", {}):
+            state["in_progress"].pop(message_id, None)
+            _save_processed_state(runtime, state)
 
 
 def _parse_model_json(text: str) -> dict:
@@ -860,6 +974,96 @@ def _backup_triage(runtime: dict, record: dict) -> Path:
     return path
 
 
+def _find_latest_backup_record(runtime: dict, message_id: str) -> tuple[Path | None, dict | None]:
+    backup_dir = Path(str(_automation_config(runtime).get("backup_dir", "/workspace/mail-triage-docker/runtime/backups")))
+    safe_message_id = _safe_filename(message_id)
+    if not backup_dir.is_dir():
+        return None, None
+
+    for path in sorted(backup_dir.glob(f"*_{safe_message_id}.json"), reverse=True):
+        record = _read_json_file(path, {})
+        if isinstance(record, dict) and str(record.get("message_id", "")).strip() == message_id:
+            return path, record
+
+    return None, None
+
+
+def _validate_feedback_payload(payload: dict) -> FeedbackPayload:
+    try:
+        return FeedbackPayload.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+
+def _apply_feedback_to_record(record: dict, feedback_payload: FeedbackPayload, feedback_path: Path, created_at: str) -> dict:
+    normalized = _normalized_record_contract(record)
+    triage = normalized.get("triage", {}) if isinstance(normalized.get("triage"), dict) else {}
+    analysis = dict(triage.get("analysis", {})) if isinstance(triage.get("analysis"), dict) else {}
+    action = dict(triage.get("action", {})) if isinstance(triage.get("action"), dict) else {}
+    approval_status = dict(triage.get("approval_status", {})) if isinstance(triage.get("approval_status"), dict) else {}
+    response_draft = dict(triage.get("response_draft", {})) if isinstance(triage.get("response_draft"), dict) else {}
+    draft_patch = feedback_payload.draft_edits.non_empty_values()
+
+    analysis["category"] = feedback_payload.corrected_category
+    approval_status["status"] = {
+        "approved": "approved",
+        "rejected": "rejected",
+        "needs_data": "needs_data",
+        "revise_draft": "pending",
+    }[feedback_payload.decision]
+    approval_status["reviewed_by"] = feedback_payload.reviewed_by
+    approval_status["last_updated"] = created_at
+
+    response_draft.update(draft_patch)
+    if draft_patch.get("body_plain") and not draft_patch.get("body_html"):
+        response_draft["body_html"] = _plain_to_html(response_draft["body_plain"])
+
+    if feedback_payload.decision == "approved":
+        action["type"] = "reply"
+        triage["processing_status"] = "processed"
+        triage["suggested_next_action"] = "Draft byl schvalen operatorom a je pripraven pro navazujici odeslani mimo MVP runtime."
+    elif feedback_payload.decision == "rejected":
+        action["type"] = "review"
+        triage["processing_status"] = "processed"
+        triage["suggested_next_action"] = "Email byl zamitnut operatorom. Neni planovana dalsi automaticka akce."
+    elif feedback_payload.decision == "needs_data":
+        action["type"] = "needs_data"
+        triage["processing_status"] = "needs_data"
+        triage["suggested_next_action"] = "Operator pozaduje doplneni dat a nasledne nove vygenerovani navrhu odpovedi."
+    else:
+        action["type"] = "reply"
+        triage["processing_status"] = "processed"
+        triage["suggested_next_action"] = "Operator upravil draft. Zkontrolujte novou verzi a rozhodnete o finalnim schvaleni."
+
+    triage["analysis"] = analysis
+    triage["action"] = action
+    triage["approval_status"] = approval_status
+    triage["response_draft"] = response_draft
+    triage["category"] = analysis.get("category", triage.get("category"))
+    triage["reply_draft"] = {
+        "subject": str(response_draft.get("subject_line", "")).strip(),
+        "body": str(response_draft.get("body_plain", "")).strip(),
+    }
+    triage["approval_request_cz"] = _build_approval_request(
+        str(analysis.get("summary_cz", "")),
+        str(triage.get("suggested_next_action", "")),
+        str(approval_status.get("status", "pending")),
+    )
+
+    normalized["triage"] = triage
+    normalized["latest_feedback"] = {
+        "contract_version": feedback_payload.contract_version,
+        "created_at": created_at,
+        "decision": feedback_payload.decision,
+        "corrected_category": feedback_payload.corrected_category,
+        "operator_notes": feedback_payload.operator_notes,
+        "reviewed_by": feedback_payload.reviewed_by,
+        "draft_edits": draft_patch,
+        "feedback_path": str(feedback_path),
+    }
+    return normalized
+
+
 def _write_mempalace_market_record(runtime: dict, record: dict) -> Path | None:
     triage = record.get("triage", {})
     if triage.get("category") != "job_offer":
@@ -1008,15 +1212,18 @@ def _process_gmail_query(runtime: dict, query: str, max_results: int) -> dict:
             skipped.append({"message_id": message_id, "reason": "already_processed"})
             continue
 
-        result = _process_gmail_message(runtime, access_token, message_id, query)
-        processed_messages[message_id] = {
-            "processed_at": _utc_now(),
-            "category": result.get("category"),
-            "subject": result.get("subject"),
-            "backup_path": result.get("backup_path"),
-        }
-        _save_processed_state(runtime, state)
-        results.append(result)
+        claimed, reason = _claim_message_processing(runtime, message_id, "process-once")
+        if not claimed:
+            skipped.append({"message_id": message_id, "reason": reason})
+            continue
+
+        try:
+            result = _process_gmail_message(runtime, access_token, message_id, query)
+            _mark_message_processed(runtime, message_id, result)
+            results.append(result)
+        except Exception:
+            _release_message_claim(runtime, message_id)
+            raise
 
     return {
         "query": query,
@@ -1043,7 +1250,34 @@ def triage_gmail_test_email() -> dict:
             "discord_sent": False,
         }
 
-    result = _process_gmail_message(runtime, access_token, str(messages[0].get("id", "")), query)
+    message_id = str(messages[0].get("id", ""))
+    claimed, reason = _claim_message_processing(runtime, message_id, "test-email")
+    if not claimed:
+        backup_path, existing_record = _find_latest_backup_record(runtime, message_id)
+        if existing_record:
+            existing_record = _normalized_record_contract(existing_record)
+            existing_record.setdefault("backup_path", str(backup_path) if backup_path else "")
+            result = _public_triage_response(existing_record)
+            result["status_reason"] = reason
+            result["query"] = query
+            return result
+
+        return {
+            "contract_version": _CONTRACT_VERSION,
+            "status": "failed",
+            "message_id": message_id,
+            "query": query,
+            "discord_sent": False,
+            "status_reason": reason,
+        }
+
+    try:
+        result = _process_gmail_message(runtime, access_token, message_id, query)
+        _mark_message_processed(runtime, message_id, result)
+    except Exception:
+        _release_message_claim(runtime, message_id)
+        raise
+
     result["query"] = query
     return result
 
@@ -1070,6 +1304,8 @@ def triage_status() -> dict:
         "automation_enabled": bool(automation.get("enabled", False)),
         "max_per_poll": automation.get("max_per_poll", 3),
         "processed_count": len(state.get("messages", {})),
+        "in_progress_count": len(state.get("in_progress", {})),
+        "reservation_ttl_seconds": _RESERVATION_TTL_SECONDS,
         "state_file": automation.get("state_file"),
         "backup_dir": automation.get("backup_dir"),
         "mempalace_market_dir": automation.get("mempalace_market_dir"),
@@ -1105,6 +1341,7 @@ def triage_pending() -> dict:
                 "route_to": action.get("route_to", ""),
                 "approval_status": approval_status,
                 "draft_subject": response_draft.get("subject_line", ""),
+                "latest_feedback": record.get("latest_feedback", {}),
                 "backup_path": str(path),
             })
     return {"pending": pending}
@@ -1114,24 +1351,41 @@ def triage_pending() -> dict:
 def triage_feedback(message_id: str, feedback: dict = Body(default_factory=dict)) -> dict:
     bundle = _load_bundle_or_raise()
     runtime = bundle["runtime"]
+    validated_feedback = _validate_feedback_payload(feedback)
+    backup_path, existing_record = _find_latest_backup_record(runtime, message_id)
+    if not backup_path or not existing_record:
+        raise HTTPException(status_code=404, detail=f"No triage backup was found for message_id '{message_id}'.")
+
     feedback_dir = Path(str(_automation_config(runtime).get("feedback_dir", "/workspace/mail-triage-docker/runtime/feedback")))
+    created_at = _utc_now()
     record = {
-        "created_at": _utc_now(),
+        "created_at": created_at,
         "message_id": message_id,
-        "feedback": feedback,
+        "feedback": validated_feedback.model_dump(mode="json"),
     }
     path = feedback_dir / f"{_safe_filename(message_id)}_{_safe_filename(record['created_at'])}.json"
     _write_json_file(path, record)
+
+    updated_backup = _apply_feedback_to_record(existing_record, validated_feedback, path, created_at)
+    _write_json_file(backup_path, updated_backup)
 
     profile_path = Path(str(_automation_config(runtime).get("instruction_profile_path", "/workspace/mail-triage-docker/runtime/instructions/profile.md")))
     profile_path.parent.mkdir(parents=True, exist_ok=True)
     with profile_path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(f"\n## Feedback {record['created_at']} - {message_id}\n\n")
         handle.write("```json\n")
-        handle.write(json.dumps(feedback, ensure_ascii=False, indent=2))
+        handle.write(json.dumps(record["feedback"], ensure_ascii=False, indent=2))
         handle.write("\n```\n")
 
-    return {"status": "recorded", "path": str(path), "instruction_profile_path": str(profile_path)}
+    updated_triage = updated_backup.get("triage", {}) if isinstance(updated_backup.get("triage"), dict) else {}
+    return {
+        "status": "recorded",
+        "path": str(path),
+        "instruction_profile_path": str(profile_path),
+        "backup_path": str(backup_path),
+        "approval_status": updated_triage.get("approval_status", {}),
+        "response_draft": updated_triage.get("response_draft", {}),
+    }
 
 
 def _automation_worker() -> None:
