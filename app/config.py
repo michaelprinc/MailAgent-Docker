@@ -56,6 +56,7 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
     integrations = runtime.get("integrations", {})
     models = runtime.get("models", {})
     routing = runtime.get("routing", {})
+    automation = runtime.get("automation", {})
 
     gmail = integrations.get("gmail", {})
     sheets = integrations.get("google_sheets", {})
@@ -100,6 +101,10 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
         "model_mode": models.get("active_mode", "Configured"),
         "active_provider": models.get("active_provider", "configured"),
         "local_gemma_prepared": local_gemma_prepared,
+        "automation": {
+            "enabled": bool(automation.get("enabled", False)),
+            "max_per_poll": automation.get("max_per_poll", 3),
+        },
         "integrations": {
             "gmail_ready": gmail_ready,
             "google_sheets_ready": sheets_ready,

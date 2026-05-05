@@ -9,6 +9,9 @@ MVP v tomto repozitari zamerne resi pripraveny runtime scaffold:
 - oddeleni non-secret workflow profilu od secret/token konfigurace
 - pripravu pro lokalni Gemma 4 endpoint pres OpenAI-compatible API
 - health endpoint a konfigurační skeleton pro dalsi implementaci integraci
+- automaticky Gmail polling v bezpecnem approval-first rezimu
+- lokalni zalohy emailu, triage vysledku a navrhu odpovedi
+- MemPalace ingest vystup pro analyzu pracovnich nabidek
 
 ## Struktura modulu
 
@@ -18,6 +21,93 @@ MVP v tomto repozitari zamerne resi pripraveny runtime scaffold:
 - `scripts/*.ps1`: auditovane wrappery `Sync -> Start -> Test`
 - `runtime/`: generovane runtime artefakty, zamerne mimo git
 - `app/`: jednoducha FastAPI sluzba pro health/config summary
+
+## Automaticky rezim
+
+Automaticke zpracovani se ridi temito hodnotami v `.env`:
+
+- `MAIL_TRIAGE_AUTOPROCESS_ENABLED=true|false`
+- `MAIL_TRIAGE_GMAIL_PROCESS_QUERY=in:inbox newer_than:14d -category:promotions -category:updates`
+- `MAIL_TRIAGE_AUTOPROCESS_MAX_PER_POLL=3`
+- `MAIL_TRIAGE_MIN_DAY_RATE_CZK=8000`
+
+Runtime uklada lokalni stav zpracovanych Gmail message ID do
+`runtime/state/processed-mail.json`, aby zpravy nezpracovaval opakovane.
+Emaily a navrhy odpovedi uklada do `runtime/backups/`. Zpetna vazba operatora
+se uklada do `runtime/feedback/` a prubezne se pripisuje do
+`runtime/instructions/profile.md`.
+
+Pracovni nabidky (`category=job_offer`) se navic zapisuji jako JSONL do
+workspace-local MemPalace ingest cesty:
+
+```text
+infra-local/mempalace-data/palaces/job-market-analysis/import/mail-triage/job-offers.jsonl
+```
+
+Tento runtime zatim emaily neposila. Vytvari navrh odpovedi a zada operatora o
+schvaleni nebo aktualizaci instrukci.
+
+## Vystupni kontrakt triage
+
+Mail triage endpointy ted vraceji explicitni strukturovany kontrakt pripraveny
+pro human-in-the-loop schvaleni. Minimalni top-level response z
+`POST /triage/gmail/test-email` a polozky v `POST /triage/gmail/process-once`
+obsahuji:
+
+- `contract_version`
+- `status` s hodnotami `processed`, `needs_data`, `failed`
+- `email_metadata`
+- `analysis`
+- `action`
+- `response_draft`
+- `approval_status`
+
+Priklad payloadu:
+
+```json
+{
+   "contract_version": "2.0",
+   "status": "processed",
+   "email_metadata": {
+      "original_message_id": "19dee372797fb240",
+      "sender": "mp***@seznam.cz",
+      "subject": "Mail triage test"
+   },
+   "analysis": {
+      "priority": "high",
+      "category": "relevant_other",
+      "sentiment": "neutralni",
+      "summary_cz": "Odesilatel testuje workflow a chce pripraveny navrh odpovedi.",
+      "urgency_score": 0.9
+   },
+   "action": {
+      "type": "reply",
+      "route_to": "urgent_agent",
+      "required_approval": true
+   },
+   "response_draft": {
+      "recipient": "mp***@seznam.cz",
+      "subject_line": "Re: Mail triage test",
+      "body_html": "<p>Dobrý den...</p>",
+      "body_plain": "Dobrý den...",
+      "tone": "pratelsky/profesionalni"
+   },
+   "approval_status": {
+      "status": "pending",
+      "reviewed_by": null,
+      "last_updated": "2026-05-05T12:00:00Z"
+   }
+}
+```
+
+`GET /triage/pending` vraci zkraceny operator-ready prehled nad backupy. Kazda
+polozka nese `status`, `summary_cz`, `route_to`, `approval_status` a
+`draft_subject`, aby slo rychle rozhodnout, co schvalit, upravit nebo vratit k
+doplneni dat.
+
+Approval workflow zustava bezpecny: runtime stale nic neodesila. Draft je jen
+pripraven pro dalsi vrstvu, napr. Discord bot nebo web UI, ktera muze nabidnout
+akce `schvalit`, `upravit` nebo `zamitnout`.
 
 ## Co vyplnit pred prvnim spustenim
 
@@ -84,6 +174,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts
 powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestEmailTriage -Verbose
 ```
 
+   Manualne spustte jeden autoprocessing cyklus:
+
+```powershell
+Invoke-RestMethod -Uri http://localhost:8742/triage/gmail/process-once -Method Post
+```
+
    Pro ziskani Gmail refresh tokenu z lokalniho OAuth flow:
 
 ```powershell
@@ -105,6 +201,9 @@ http://localhost:8742/workflow
 http://localhost:8742/models/local/test
 http://localhost:8742/integrations/gmail/test
 http://localhost:8742/triage/gmail/test-email
+http://localhost:8742/triage/gmail/process-once
+http://localhost:8742/triage/status
+http://localhost:8742/triage/pending
 ```
 
 ## Model modes

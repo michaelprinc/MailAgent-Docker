@@ -184,6 +184,7 @@ try {
     $resolvedLogLevel = Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_LOG_LEVEL' -DotEnv $dotEnv -DefaultValue 'INFO'
     $resolvedTelegramEnabled = ConvertTo-MailTriageBoolString -Value (ConvertTo-MailTriageBool -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_TELEGRAM_ENABLED' -DotEnv $dotEnv -DefaultValue 'false'))
     $resolvedDiscordEnabled = ConvertTo-MailTriageBoolString -Value (ConvertTo-MailTriageBool -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_ENABLED' -DotEnv $dotEnv -DefaultValue 'false'))
+    $resolvedAutoprocessEnabled = ConvertTo-MailTriageBoolString -Value (ConvertTo-MailTriageBool -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_AUTOPROCESS_ENABLED' -DotEnv $dotEnv -DefaultValue 'false'))
 
     $activeProvider = switch ($resolvedModelMode) {
         'Codex' { 'openai-codex' }
@@ -203,6 +204,16 @@ service:
   name: mail-triage-agent
   log_level: "$(ConvertTo-MailTriageYamlString -Value $resolvedLogLevel)"
   mode: dry-run
+
+automation:
+  enabled: $resolvedAutoprocessEnabled
+  max_per_poll: $(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_AUTOPROCESS_MAX_PER_POLL' -DotEnv $dotEnv -DefaultValue '3'))
+  backup_dir: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_BACKUP_DIR' -DotEnv $dotEnv -DefaultValue '/workspace/mail-triage-docker/runtime/backups'))"
+  state_file: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_STATE_FILE' -DotEnv $dotEnv -DefaultValue '/workspace/mail-triage-docker/runtime/state/processed-mail.json'))"
+  feedback_dir: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_FEEDBACK_DIR' -DotEnv $dotEnv -DefaultValue '/workspace/mail-triage-docker/runtime/feedback'))"
+  instruction_profile_path: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_INSTRUCTION_PROFILE_PATH' -DotEnv $dotEnv -DefaultValue '/workspace/mail-triage-docker/runtime/instructions/profile.md'))"
+  mempalace_market_dir: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_MEMPALACE_MARKET_DIR' -DotEnv $dotEnv -DefaultValue '/workspace/mempalace/job-market-analysis/import/mail-triage'))"
+  min_day_rate_czk: $(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_MIN_DAY_RATE_CZK' -DotEnv $dotEnv -DefaultValue '8000'))
 
 paths:
   workflow_profile: "/workspace/mail-triage-docker/config/workflow.profile.yaml"
@@ -234,6 +245,7 @@ models:
 integrations:
   gmail:
     poll_seconds: $(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_POLL_SECONDS' -DotEnv $dotEnv -DefaultValue '30'))
+    process_query: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_PROCESS_QUERY' -DotEnv $dotEnv -DefaultValue 'in:inbox newer_than:14d -category:promotions -category:updates'))"
     auth:
       client_id: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_CLIENT_ID' -DotEnv $dotEnv))"
       client_secret: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_CLIENT_SECRET' -DotEnv $dotEnv))"

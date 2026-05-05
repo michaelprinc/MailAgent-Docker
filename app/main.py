@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import html
 import json
+from pathlib import Path
 import re
+import threading
+import time
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 
 from config import ConfigLoadError, build_summary, load_runtime_bundle
 
@@ -18,6 +23,21 @@ app = FastAPI(
     version="0.1.0",
     description="Docker runtime scaffold for Gmail triage and routing.",
 )
+
+_worker_started = False
+_worker_lock = threading.Lock()
+
+_CONTRACT_VERSION = "2.0"
+_ALLOWED_CATEGORIES = {"job_offer", "relevant_other", "commercial", "update", "unknown"}
+_ALLOWED_ROUTE_AGENTS = {"urgent", "semi-urgent", "other"}
+_ALLOWED_PROCESSING_STATUSES = {"processed", "needs_data", "failed"}
+_ALLOWED_APPROVAL_STATUSES = {"pending", "needs_data", "approved", "rejected", "failed"}
+_ROUTE_TO_BY_AGENT = {
+    "urgent": "urgent_agent",
+    "semi-urgent": "semi_urgent_agent",
+    "other": "other_agent",
+}
+_AGENT_BY_ROUTE_TO = {value: key for key, value in _ROUTE_TO_BY_AGENT.items()}
 
 
 def _load_bundle_or_raise() -> dict:
@@ -131,6 +151,406 @@ def _send_discord_message(discord: dict, content: str) -> bool:
         return False
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _safe_filename(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip("-")
+    return cleaned[:120] or "item"
+
+
+def _read_json_file(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def _write_json_file(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    tmp_path.replace(path)
+
+
+def _append_jsonl(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(value, ensure_ascii=False, sort_keys=True))
+        handle.write("\n")
+
+
+def _automation_config(runtime: dict) -> dict:
+    return runtime.get("automation", {})
+
+
+def _processed_state(runtime: dict) -> dict:
+    state_file = Path(str(_automation_config(runtime).get("state_file", "/workspace/mail-triage-docker/runtime/state/processed-mail.json")))
+    state = _read_json_file(state_file, {"messages": {}})
+    if not isinstance(state, dict):
+        state = {"messages": {}}
+    if not isinstance(state.get("messages"), dict):
+        state["messages"] = {}
+    return state
+
+
+def _save_processed_state(runtime: dict, state: dict) -> None:
+    state_file = Path(str(_automation_config(runtime).get("state_file", "/workspace/mail-triage-docker/runtime/state/processed-mail.json")))
+    _write_json_file(state_file, state)
+
+
+def _parse_model_json(text: str) -> dict:
+    cleaned = text.strip()
+    cleaned = re.sub(r"^```(?:json)?", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"```$", "", cleaned).strip()
+
+    candidates = [cleaned]
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if match:
+        candidates.insert(0, match.group(0))
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return {
+        "processing_status": "failed",
+        "category": "unknown",
+        "should_process": True,
+        "priority": "unknown",
+        "route_agent": "other",
+        "requested_task": "Model did not return valid JSON.",
+        "suggested_next_action": "Vyžádat si uživatelskou zpětnou vazbu a upravit instrukční profil.",
+        "response_draft": {
+            "recipient": "",
+            "subject_line": "",
+            "body_html": "",
+            "body_plain": "",
+            "tone": "profesionalni",
+        },
+        "reply_draft": {
+            "subject": "",
+            "body": "",
+        },
+        "approval_status": {
+            "status": "failed",
+            "reviewed_by": None,
+            "last_updated": _utc_now(),
+        },
+        "approval_request_cz": "Model nevrátil validní JSON. Zkontrolujte zálohu a doplňte instrukce.",
+        "raw_model_text": text[:2000],
+    }
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "y", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "n", "off"}:
+            return False
+    return default
+
+
+def _plain_to_html(text: str) -> str:
+    plain = str(text).strip()
+    if not plain:
+        return ""
+    paragraphs = [segment.strip() for segment in re.split(r"\n\s*\n", plain) if segment.strip()]
+    if not paragraphs:
+        paragraphs = [plain]
+    return "".join(f"<p>{html.escape(paragraph).replace(chr(10), '<br/>')}</p>" for paragraph in paragraphs)
+
+
+def _normalize_route_agent(value: str) -> str:
+    normalized = str(value).strip().lower().replace("_", "-")
+    if normalized in _ALLOWED_ROUTE_AGENTS:
+        return normalized
+    return "other"
+
+
+def _normalize_category(value: str) -> str:
+    normalized = str(value).strip().lower()
+    if normalized in _ALLOWED_CATEGORIES:
+        return normalized
+    return "unknown"
+
+
+def _normalize_processing_status(value: str, default: str = "processed") -> str:
+    normalized = str(value).strip().lower()
+    if normalized in _ALLOWED_PROCESSING_STATUSES:
+        return normalized
+    return default
+
+
+def _normalize_approval_state(value: str, default: str = "pending") -> str:
+    normalized = str(value).strip().lower()
+    if normalized in _ALLOWED_APPROVAL_STATUSES:
+        return normalized
+    return default
+
+
+def _normalize_urgency_score(value: Any, priority: str, route_agent: str) -> float:
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        priority_key = str(priority).strip().lower()
+        fallback_scores = {
+            "urgent": 0.95,
+            "high": 0.9,
+            "semi-urgent": 0.65,
+            "medium": 0.6,
+            "normal": 0.45,
+            "low": 0.25,
+            "unknown": 0.5,
+        }
+        score = fallback_scores.get(priority_key)
+        if score is None:
+            score = {"urgent": 0.95, "semi-urgent": 0.65, "other": 0.4}.get(route_agent, 0.5)
+    return max(0.0, min(1.0, score))
+
+
+def _normalize_response_draft(result: dict, subject: str, sender: str) -> dict:
+    response_draft = result.get("response_draft", {})
+    reply_draft = result.get("reply_draft", {})
+
+    if isinstance(response_draft, str):
+        response_draft = {"body_plain": response_draft}
+    if isinstance(reply_draft, str):
+        reply_draft = {
+            "subject": f"Re: {subject}",
+            "body": reply_draft,
+        }
+
+    if not isinstance(response_draft, dict):
+        response_draft = {}
+    if not isinstance(reply_draft, dict):
+        reply_draft = {}
+
+    body_plain = str(
+        response_draft.get("body_plain")
+        or response_draft.get("body")
+        or reply_draft.get("body", "")
+    ).strip()
+    body_html = str(response_draft.get("body_html", "")).strip() or _plain_to_html(body_plain)
+    subject_line = str(
+        response_draft.get("subject_line")
+        or response_draft.get("subject")
+        or reply_draft.get("subject", "")
+    ).strip() or f"Re: {subject}"
+    recipient = str(response_draft.get("recipient", "")).strip() or _mask_email(sender)
+    tone = str(response_draft.get("tone", "")).strip() or "pratelsky/profesionalni"
+
+    return {
+        "recipient": recipient,
+        "subject_line": subject_line,
+        "body_html": body_html,
+        "body_plain": body_plain,
+        "tone": tone,
+    }
+
+
+def _build_summary_cz(subject: str, requested_task: str, suggested_next_action: str) -> str:
+    summary = str(requested_task).strip() or str(suggested_next_action).strip()
+    if summary:
+        return summary[:400]
+    trimmed_subject = str(subject).strip()
+    if trimmed_subject:
+        return f"Email s predmetem '{trimmed_subject[:160]}' ceka na zpracovani."
+    return "Email ceka na zpracovani."
+
+
+def _build_approval_request(summary_cz: str, suggested_next_action: str, approval_status: str) -> str:
+    prefix = {
+        "pending": "Ke schvaleni",
+        "needs_data": "Je potreba doplnit data",
+        "approved": "Schvaleno",
+        "rejected": "Zamitnuto",
+        "failed": "Zpracovani selhalo",
+    }.get(approval_status, "Ke schvaleni")
+    detail = str(suggested_next_action).strip() or str(summary_cz).strip()
+    if not detail:
+        return prefix
+    return f"{prefix}: {detail[:300]}"
+
+
+def _normalize_triage_result(result: dict, subject: str, sender: str, message_id: str, processed_at: str | None = None) -> dict:
+    processed_at = processed_at or _utc_now()
+    analysis = result.get("analysis", {}) if isinstance(result.get("analysis"), dict) else {}
+    action = result.get("action", {}) if isinstance(result.get("action"), dict) else {}
+    approval = result.get("approval_status", {}) if isinstance(result.get("approval_status"), dict) else {}
+    job_market_record = result.get("job_market_record", {}) if isinstance(result.get("job_market_record"), dict) else {}
+    response_draft = _normalize_response_draft(result, subject, sender)
+
+    route_agent = _normalize_route_agent(
+        result.get("route_agent")
+        or _AGENT_BY_ROUTE_TO.get(str(action.get("route_to", "")).strip().lower(), "other")
+    )
+    route_to = str(action.get("route_to", "")).strip() or _ROUTE_TO_BY_AGENT.get(route_agent, "other_agent")
+    category = _normalize_category(analysis.get("category") or result.get("category", "unknown"))
+    priority = str(analysis.get("priority") or result.get("priority", "unknown")).strip() or "unknown"
+    language = str(result.get("language") or analysis.get("language") or "unknown").strip() or "unknown"
+    summary_cz = str(analysis.get("summary_cz", "")).strip() or _build_summary_cz(
+        subject,
+        result.get("requested_task", ""),
+        result.get("suggested_next_action", ""),
+    )
+
+    inferred_approval_status = "pending"
+    if str(action.get("type", "")).strip().lower() == "needs_data":
+        inferred_approval_status = "needs_data"
+    approval_status = _normalize_approval_state(approval.get("status", ""), inferred_approval_status)
+    processing_status = _normalize_processing_status(
+        result.get("processing_status") or result.get("status") or (
+            "failed" if approval_status == "failed" else "needs_data" if approval_status == "needs_data" else "processed"
+        ),
+        default="processed",
+    )
+
+    should_process = _coerce_bool(result.get("should_process"), category not in {"commercial", "update"})
+    if processing_status == "failed":
+        should_process = False
+
+    action_type = str(action.get("type", "")).strip().lower()
+    if not action_type:
+        if processing_status == "needs_data":
+            action_type = "needs_data"
+        elif response_draft["body_plain"]:
+            action_type = "reply"
+        else:
+            action_type = "review"
+
+    suggested_next_action = str(result.get("suggested_next_action", "")).strip()
+    if not suggested_next_action:
+        if processing_status == "needs_data":
+            suggested_next_action = "Doplnit chybejici podklady a znovu vygenerovat navrh odpovedi."
+        elif processing_status == "failed":
+            suggested_next_action = "Zkontrolovat zalohu a zopakovat triage se zpresnenymi instrukcemi."
+        else:
+            suggested_next_action = "Zkontrolovat navrh odpovedi a rozhodnout schvalit, upravit nebo zamitnout."
+
+    requested_task = str(result.get("requested_task", "")).strip() or summary_cz
+    reviewed_by = approval.get("reviewed_by")
+    if reviewed_by in ("", [], {}):
+        reviewed_by = None
+    last_updated = str(approval.get("last_updated", "")).strip() or processed_at
+    required_approval = _coerce_bool(action.get("required_approval"), True)
+
+    return {
+        "contract_version": _CONTRACT_VERSION,
+        "processing_status": processing_status,
+        "email_metadata": {
+            "original_message_id": str(message_id).strip(),
+            "sender": _mask_email(sender),
+            "subject": str(subject).strip(),
+        },
+        "analysis": {
+            "priority": priority,
+            "category": category,
+            "sentiment": str(analysis.get("sentiment", "")).strip() or "neutralni",
+            "summary_cz": summary_cz,
+            "urgency_score": _normalize_urgency_score(analysis.get("urgency_score"), priority, route_agent),
+        },
+        "action": {
+            "type": action_type,
+            "route_to": route_to,
+            "required_approval": required_approval,
+        },
+        "response_draft": response_draft,
+        "approval_status": {
+            "status": approval_status,
+            "reviewed_by": reviewed_by,
+            "last_updated": last_updated,
+        },
+        "category": category,
+        "should_process": should_process,
+        "language": language,
+        "priority": priority,
+        "route_agent": route_agent,
+        "requested_task": requested_task,
+        "suggested_next_action": suggested_next_action,
+        "job_market_record": job_market_record,
+        "reply_draft": {
+            "subject": response_draft["subject_line"],
+            "body": response_draft["body_plain"],
+        },
+        "approval_request_cz": _build_approval_request(summary_cz, suggested_next_action, approval_status),
+    }
+
+
+def _public_triage_response(record: dict) -> dict:
+    triage = record.get("triage", {}) if isinstance(record.get("triage"), dict) else {}
+    response_draft = triage.get("response_draft", {}) if isinstance(triage.get("response_draft"), dict) else {}
+    analysis = triage.get("analysis", {}) if isinstance(triage.get("analysis"), dict) else {}
+
+    return {
+        "contract_version": triage.get("contract_version", _CONTRACT_VERSION),
+        "message_id": record.get("message_id"),
+        "thread_id": record.get("thread_id"),
+        "status": triage.get("processing_status", "processed"),
+        "category": triage.get("category"),
+        "should_process": triage.get("should_process"),
+        "subject": str(record.get("subject", ""))[:200],
+        "from": record.get("from"),
+        "email_metadata": triage.get("email_metadata", {}),
+        "analysis": analysis,
+        "action": triage.get("action", {}),
+        "response_draft": response_draft,
+        "approval_status": triage.get("approval_status", {}),
+        "backup_path": record.get("backup_path", ""),
+        "mempalace_market_path": record.get("mempalace_market_path", ""),
+        "discord_sent": bool(record.get("discord_sent", False)),
+        "draft_preview": str(response_draft.get("body_plain", ""))[:500],
+        "summary_cz": analysis.get("summary_cz", ""),
+    }
+
+
+def _normalized_record_contract(record: dict) -> dict:
+    normalized = dict(record)
+    triage = normalized.get("triage", {}) if isinstance(normalized.get("triage"), dict) else {}
+    normalized["triage"] = _normalize_triage_result(
+        triage,
+        str(normalized.get("subject", "")),
+        str(normalized.get("from_raw") or normalized.get("from") or ""),
+        str(normalized.get("message_id", "")),
+        processed_at=str(normalized.get("processed_at") or _utc_now()),
+    )
+    return normalized
+
+
+def _build_triage_prompt(subject: str, sender: str, text: str, min_day_rate_czk: int) -> str:
+    return (
+        "You are Mail Triage Agent. Return ONLY valid JSON, no markdown.\n"
+        "Allowed category values: job_offer, relevant_other, commercial, update, unknown.\n"
+        "Set commercial/update should_process=false. If the email needs external data before a reliable reply can be written, set approval_status.status to needs_data and action.type to needs_data.\n"
+        "For job_offer write a Czech reply draft. Ask about role, contract, remote/on-site, workload, budget/rate. If rate is discussed, state minimum requested rate "
+        f"{min_day_rate_czk} CZK per man day.\n"
+        "Respond in Czech for summary and draft.\n"
+        "JSON keys: analysis, action, response_draft, approval_status, category, should_process, language, priority, route_agent, requested_task, suggested_next_action, job_market_record.\n"
+        "analysis must contain priority, category, sentiment, summary_cz, urgency_score.\n"
+        "action must contain type, route_to, required_approval. Use route_to values urgent_agent, semi_urgent_agent, other_agent.\n"
+        "response_draft must contain recipient, subject_line, body_html, body_plain, tone.\n"
+        "approval_status must contain status, reviewed_by, last_updated. status must be one of pending, needs_data, approved, rejected, failed.\n\n"
+        f"Subject: {subject}\n"
+        f"From: {_mask_email(sender)}\n"
+        f"Body:\n{text[:2500]}\n"
+    )
+
+
 @app.post("/models/local/test")
 def test_local_model() -> dict:
     bundle = _load_bundle_or_raise()
@@ -196,12 +616,21 @@ def _call_local_completion(runtime: dict, prompt: str, max_tokens: int = 256) ->
 
     payload = {
         "model": model,
-        "prompt": prompt,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a precise mail triage assistant. Follow the requested output format exactly.",
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            },
+        ],
         "max_tokens": max_tokens,
         "temperature": 0,
     }
     request = Request(
-        f"{base_url}/completions",
+        f"{base_url}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
@@ -211,10 +640,11 @@ def _call_local_completion(runtime: dict, prompt: str, max_tokens: int = 256) ->
     )
 
     try:
-        with urlopen(request, timeout=90) as response:
+        with urlopen(request, timeout=120) as response:
             body = response.read().decode("utf-8", "replace")
     except HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"Local model endpoint returned {exc.code}.") from exc
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        raise HTTPException(status_code=502, detail=f"Local model endpoint returned {exc.code}: {detail}") from exc
     except URLError as exc:
         raise HTTPException(status_code=502, detail=f"Local model request failed: {exc.reason}") from exc
 
@@ -226,7 +656,11 @@ def _call_local_completion(runtime: dict, prompt: str, max_tokens: int = 256) ->
     choices = result.get("choices", [])
     text = ""
     if choices and isinstance(choices[0], dict):
-        text = str(choices[0].get("text", "")).strip()
+        message = choices[0].get("message")
+        if isinstance(message, dict):
+            text = str(message.get("content", "")).strip()
+        else:
+            text = str(choices[0].get("text", "")).strip()
 
     return {
         "model": model,
@@ -399,70 +833,332 @@ def _mask_email(value: str) -> str:
     return f"{local[:2]}***@{domain}"
 
 
-@app.post("/triage/gmail/test-email")
-def triage_gmail_test_email() -> dict:
-    bundle = _load_bundle_or_raise()
-    runtime = bundle["runtime"]
-    integrations = runtime.get("integrations", {})
-    gmail = integrations.get("gmail", {})
-    discord = integrations.get("discord", {})
-    access_token = _exchange_gmail_refresh_token(gmail)
-    query = str(gmail.get("test_query", "")).strip() or 'subject:"Mail triage test" newer_than:7d'
-
+def _list_gmail_messages(access_token: str, query: str, max_results: int) -> list[dict]:
     list_url = (
         "https://gmail.googleapis.com/gmail/v1/users/me/messages"
-        f"?q={quote(query, safe='')}&maxResults=1"
+        f"?q={quote(query, safe='')}&maxResults={max(1, max_results)}"
     )
     listed = _gmail_api_get(access_token, list_url)
     messages = listed.get("messages", [])
-    if not messages:
-        return {
-            "status": "no_messages",
-            "query": query,
-            "discord_sent": False,
-        }
+    return messages if isinstance(messages, list) else []
 
-    message_id = str(messages[0].get("id", ""))
-    message = _gmail_api_get(
+
+def _load_gmail_message(access_token: str, message_id: str) -> dict:
+    return _gmail_api_get(
         access_token,
         "https://gmail.googleapis.com/gmail/v1/users/me/messages/"
         f"{quote(message_id, safe='')}?format=full",
     )
 
+
+def _backup_triage(runtime: dict, record: dict) -> Path:
+    backup_dir = Path(str(_automation_config(runtime).get("backup_dir", "/workspace/mail-triage-docker/runtime/backups")))
+    timestamp = _safe_filename(record.get("processed_at", _utc_now()))
+    message_id = _safe_filename(str(record.get("message_id", "message")))
+    path = backup_dir / f"{timestamp}_{message_id}.json"
+    _write_json_file(path, record)
+    return path
+
+
+def _write_mempalace_market_record(runtime: dict, record: dict) -> Path | None:
+    triage = record.get("triage", {})
+    if triage.get("category") != "job_offer":
+        return None
+
+    market_dir = Path(str(_automation_config(runtime).get("mempalace_market_dir", "/workspace/mempalace/job-market-analysis/import/mail-triage")))
+    path = market_dir / "job-offers.jsonl"
+    market_record = {
+        "type": "mail_triage_job_offer",
+        "created_at": record.get("processed_at"),
+        "message_id": record.get("message_id"),
+        "subject": record.get("subject"),
+        "from": record.get("from"),
+        "date": record.get("date"),
+        "min_day_rate_czk": _automation_config(runtime).get("min_day_rate_czk", 8000),
+        "job_market_record": triage.get("job_market_record", {}),
+        "response_draft": triage.get("response_draft", {}),
+        "reply_draft": triage.get("reply_draft", {}),
+        "source_backup": record.get("backup_path"),
+    }
+    _append_jsonl(path, market_record)
+    return path
+
+
+def _format_triage_discord(record: dict) -> str:
+    triage = record.get("triage", {})
+    analysis = triage.get("analysis", {}) if isinstance(triage.get("analysis"), dict) else {}
+    action = triage.get("action", {}) if isinstance(triage.get("action"), dict) else {}
+    approval_status = triage.get("approval_status", {}) if isinstance(triage.get("approval_status"), dict) else {}
+    draft = triage.get("response_draft", {}) if isinstance(triage.get("response_draft"), dict) else {}
+    draft_body = str(draft.get("body_plain", "")).strip()
+    if len(draft_body) > 900:
+        draft_body = draft_body[:900] + "..."
+
+    return (
+        "Mail triage processed\n"
+        f"Processing status: {triage.get('processing_status')}\n"
+        f"Category: {analysis.get('category', triage.get('category'))}\n"
+        f"Priority: {analysis.get('priority', triage.get('priority'))}\n"
+        f"Route: {action.get('route_to', triage.get('route_agent'))}\n"
+        f"Subject: {str(record.get('subject', ''))[:160]}\n"
+        f"From: {record.get('from')}\n"
+        f"Summary: {str(analysis.get('summary_cz', triage.get('requested_task', '')))[:300]}\n"
+        f"Next: {str(triage.get('suggested_next_action', ''))[:300]}\n"
+        f"Approval: {str(approval_status.get('status', triage.get('approval_request_cz', '')))[:300]}\n"
+        f"Draft subject: {str(draft.get('subject_line', triage.get('reply_draft', {}).get('subject', '')))[:160]}\n"
+        f"Draft body:\n{draft_body}"
+    )
+
+
+def _process_gmail_message(runtime: dict, access_token: str, message_id: str, source_query: str) -> dict:
+    integrations = runtime.get("integrations", {})
+    discord = integrations.get("discord", {})
+    message = _load_gmail_message(access_token, message_id)
+
     subject = _message_header(message, "Subject")
     sender = _message_header(message, "From")
     date_value = _message_header(message, "Date")
     text = _extract_message_text(message.get("payload", {}))
-    text_for_model = text[:3000]
+    min_day_rate_czk = int(_automation_config(runtime).get("min_day_rate_czk", 8000) or 8000)
 
-    prompt = (
-        "You are a cautious email triage agent. Analyze the email and return a compact Czech summary.\n"
-        "Return these fields in plain text: priority, route_agent, requested_task, suggested_next_action.\n"
-        "Use route_agent as one of: urgent, semi-urgent, other.\n\n"
-        f"Subject: {subject}\n"
-        f"From: {_mask_email(sender)}\n"
-        f"Body: {text_for_model}\n"
-    )
-    model_result = _call_local_completion(runtime, prompt, max_tokens=256)
-    model_text = model_result["text"][:800]
+    prompt = _build_triage_prompt(subject, sender, text, min_day_rate_czk)
+    try:
+        model_result = _call_local_completion(runtime, prompt, max_tokens=350)
+        parsed = _parse_model_json(model_result["text"])
+    except HTTPException as exc:
+        model_result = {
+            "model": runtime.get("models", {}).get("local_gemma", {}).get("model", "local"),
+            "text": str(exc.detail),
+        }
+        parsed = {
+            "processing_status": "failed",
+            "category": "unknown",
+            "should_process": True,
+            "language": "unknown",
+            "priority": "unknown",
+            "route_agent": "other",
+            "requested_task": "Lokální model selhal při klasifikaci.",
+            "suggested_next_action": "Zkontrolovat zálohu emailu a doplnit instrukce nebo opakovat zpracování.",
+            "response_draft": {
+                "recipient": _mask_email(sender),
+                "subject_line": f"Re: {subject}",
+                "body_html": "",
+                "body_plain": "",
+                "tone": "profesionalni",
+            },
+            "reply_draft": {
+                "subject": f"Re: {subject}",
+                "body": "",
+            },
+            "approval_status": {
+                "status": "failed",
+                "reviewed_by": None,
+                "last_updated": _utc_now(),
+            },
+            "approval_request_cz": "Model selhal. Prosím zkontrolujte zálohu a doplňte, jak má agent podobný email příště vyřídit.",
+        }
+    triage = _normalize_triage_result(parsed, subject, sender, message_id)
 
-    discord_content = (
-        "Mail triage test processed\n"
-        f"Subject: {subject[:160]}\n"
-        f"From: {_mask_email(sender)}\n"
-        f"Model: {model_result['model']}\n"
-        f"Summary: {model_text[:1200]}"
-    )
-    discord_sent = _send_discord_message(discord, discord_content)
+    record = {
+        "processed_at": _utc_now(),
+        "contract_version": _CONTRACT_VERSION,
+        "source_query": source_query,
+        "message_id": message_id,
+        "thread_id": message.get("threadId"),
+        "subject": subject,
+        "from": _mask_email(sender),
+        "from_raw": sender,
+        "date": date_value,
+        "body": text,
+        "snippet": message.get("snippet"),
+        "model": model_result["model"],
+        "raw_model_text": model_result["text"],
+        "triage": triage,
+    }
+
+    backup_path = _backup_triage(runtime, record)
+    record["backup_path"] = str(backup_path)
+    _write_json_file(backup_path, record)
+    mempalace_path = _write_mempalace_market_record(runtime, record)
+    if mempalace_path:
+        record["mempalace_market_path"] = str(mempalace_path)
+        _write_json_file(backup_path, record)
+
+    discord_sent = _send_discord_message(discord, _format_triage_discord(record))
+    record["discord_sent"] = discord_sent
+    _write_json_file(backup_path, record)
+
+    return _public_triage_response(record)
+
+
+def _process_gmail_query(runtime: dict, query: str, max_results: int) -> dict:
+    gmail = runtime.get("integrations", {}).get("gmail", {})
+    access_token = _exchange_gmail_refresh_token(gmail)
+    state = _processed_state(runtime)
+    processed_messages = state["messages"]
+    candidates = _list_gmail_messages(access_token, query, max_results=max_results)
+
+    results = []
+    skipped = []
+    for candidate in candidates:
+        message_id = str(candidate.get("id", ""))
+        if not message_id:
+            continue
+        if message_id in processed_messages:
+            skipped.append({"message_id": message_id, "reason": "already_processed"})
+            continue
+
+        result = _process_gmail_message(runtime, access_token, message_id, query)
+        processed_messages[message_id] = {
+            "processed_at": _utc_now(),
+            "category": result.get("category"),
+            "subject": result.get("subject"),
+            "backup_path": result.get("backup_path"),
+        }
+        _save_processed_state(runtime, state)
+        results.append(result)
 
     return {
-        "status": "processed",
         "query": query,
-        "subject": subject[:200],
-        "from": _mask_email(sender),
-        "date": date_value,
-        "body_chars": len(text),
-        "model": model_result["model"],
-        "model_response_preview": model_text,
-        "discord_sent": discord_sent,
+        "processed_count": len(results),
+        "skipped_count": len(skipped),
+        "results": results,
+        "skipped": skipped,
     }
+
+
+@app.post("/triage/gmail/test-email")
+def triage_gmail_test_email() -> dict:
+    bundle = _load_bundle_or_raise()
+    runtime = bundle["runtime"]
+    gmail = runtime.get("integrations", {}).get("gmail", {})
+    access_token = _exchange_gmail_refresh_token(gmail)
+    query = str(gmail.get("test_query", "")).strip() or 'subject:"Mail triage test" newer_than:7d'
+    messages = _list_gmail_messages(access_token, query, max_results=1)
+    if not messages:
+        return {
+            "contract_version": _CONTRACT_VERSION,
+            "status": "no_messages",
+            "query": query,
+            "discord_sent": False,
+        }
+
+    result = _process_gmail_message(runtime, access_token, str(messages[0].get("id", "")), query)
+    result["query"] = query
+    return result
+
+
+@app.post("/triage/gmail/process-once")
+def process_gmail_once() -> dict:
+    bundle = _load_bundle_or_raise()
+    runtime = bundle["runtime"]
+    automation = _automation_config(runtime)
+    gmail = runtime.get("integrations", {}).get("gmail", {})
+    query = str(gmail.get("process_query", "")).strip() or "in:inbox newer_than:14d -category:promotions -category:updates"
+    max_per_poll = int(automation.get("max_per_poll", 3) or 3)
+    return _process_gmail_query(runtime, query, max_results=max_per_poll)
+
+
+@app.get("/triage/status")
+def triage_status() -> dict:
+    bundle = _load_bundle_or_raise()
+    runtime = bundle["runtime"]
+    automation = _automation_config(runtime)
+    state = _processed_state(runtime)
+    return {
+        "contract_version": _CONTRACT_VERSION,
+        "automation_enabled": bool(automation.get("enabled", False)),
+        "max_per_poll": automation.get("max_per_poll", 3),
+        "processed_count": len(state.get("messages", {})),
+        "state_file": automation.get("state_file"),
+        "backup_dir": automation.get("backup_dir"),
+        "mempalace_market_dir": automation.get("mempalace_market_dir"),
+    }
+
+
+@app.get("/triage/pending")
+def triage_pending() -> dict:
+    bundle = _load_bundle_or_raise()
+    runtime = bundle["runtime"]
+    backup_dir = Path(str(_automation_config(runtime).get("backup_dir", "/workspace/mail-triage-docker/runtime/backups")))
+    pending = []
+    if backup_dir.is_dir():
+        for path in sorted(backup_dir.glob("*.json"), reverse=True)[:50]:
+            record = _read_json_file(path, {})
+            if not isinstance(record, dict):
+                continue
+            record = _normalized_record_contract(record)
+            triage = record.get("triage", {})
+            analysis = triage.get("analysis", {}) if isinstance(triage.get("analysis"), dict) else {}
+            action = triage.get("action", {}) if isinstance(triage.get("action"), dict) else {}
+            approval_status = triage.get("approval_status", {}) if isinstance(triage.get("approval_status"), dict) else {}
+            response_draft = triage.get("response_draft", {}) if isinstance(triage.get("response_draft"), dict) else {}
+            pending.append({
+                "contract_version": triage.get("contract_version", _CONTRACT_VERSION),
+                "message_id": record.get("message_id"),
+                "subject": record.get("subject"),
+                "from": record.get("from"),
+                "status": triage.get("processing_status"),
+                "category": analysis.get("category", triage.get("category")),
+                "priority": analysis.get("priority", triage.get("priority")),
+                "summary_cz": analysis.get("summary_cz", ""),
+                "route_to": action.get("route_to", ""),
+                "approval_status": approval_status,
+                "draft_subject": response_draft.get("subject_line", ""),
+                "backup_path": str(path),
+            })
+    return {"pending": pending}
+
+
+@app.post("/triage/feedback/{message_id}")
+def triage_feedback(message_id: str, feedback: dict = Body(default_factory=dict)) -> dict:
+    bundle = _load_bundle_or_raise()
+    runtime = bundle["runtime"]
+    feedback_dir = Path(str(_automation_config(runtime).get("feedback_dir", "/workspace/mail-triage-docker/runtime/feedback")))
+    record = {
+        "created_at": _utc_now(),
+        "message_id": message_id,
+        "feedback": feedback,
+    }
+    path = feedback_dir / f"{_safe_filename(message_id)}_{_safe_filename(record['created_at'])}.json"
+    _write_json_file(path, record)
+
+    profile_path = Path(str(_automation_config(runtime).get("instruction_profile_path", "/workspace/mail-triage-docker/runtime/instructions/profile.md")))
+    profile_path.parent.mkdir(parents=True, exist_ok=True)
+    with profile_path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"\n## Feedback {record['created_at']} - {message_id}\n\n")
+        handle.write("```json\n")
+        handle.write(json.dumps(feedback, ensure_ascii=False, indent=2))
+        handle.write("\n```\n")
+
+    return {"status": "recorded", "path": str(path), "instruction_profile_path": str(profile_path)}
+
+
+def _automation_worker() -> None:
+    while True:
+        try:
+            bundle = load_runtime_bundle()
+            runtime = bundle["runtime"]
+            automation = _automation_config(runtime)
+            if bool(automation.get("enabled", False)):
+                gmail = runtime.get("integrations", {}).get("gmail", {})
+                query = str(gmail.get("process_query", "")).strip() or "in:inbox newer_than:14d -category:promotions -category:updates"
+                max_per_poll = int(automation.get("max_per_poll", 3) or 3)
+                _process_gmail_query(runtime, query, max_results=max_per_poll)
+
+            poll_seconds = int(runtime.get("integrations", {}).get("gmail", {}).get("poll_seconds", 30) or 30)
+            time.sleep(max(15, poll_seconds))
+        except Exception as exc:
+            print(f"mail triage automation worker error: {exc}", flush=True)
+            time.sleep(60)
+
+
+@app.on_event("startup")
+def start_automation_worker() -> None:
+    global _worker_started
+    with _worker_lock:
+        if _worker_started:
+            return
+        _worker_started = True
+        thread = threading.Thread(target=_automation_worker, name="mail-triage-automation", daemon=True)
+        thread.start()

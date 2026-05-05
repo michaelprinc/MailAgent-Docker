@@ -1,5 +1,9 @@
 .env
 runtime/*.env
 runtime/bootstrap/
+runtime/backups/
+runtime/feedback/
+runtime/instructions/
+runtime/state/
 !runtime/.gitkeep
 scripts/*.bak-*

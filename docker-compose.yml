@@ -22,6 +22,8 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./:/workspace/mail-triage-docker:ro
+      - ./runtime:/workspace/mail-triage-docker/runtime:rw
+      - ../../infra-local/mempalace-data/palaces/job-market-analysis/import/mail-triage:/workspace/mempalace/job-market-analysis/import/mail-triage:rw
     command:
       - sh
       - -lc

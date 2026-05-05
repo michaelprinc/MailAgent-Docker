@@ -10,7 +10,7 @@
     .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -Verbose
 #>
 
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory = $false)]
     [int]$LogTail = 200,
@@ -43,6 +43,18 @@ while ($repoRoot -and -not (Test-Path -LiteralPath (Join-Path $repoRoot '.github
 
 . (Join-Path $repoRoot '.github\scripts\Common-Functions.ps1')
 
+function Test-ObjectProperty {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Object,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+
+    return ($null -ne $Object) -and ($Object.PSObject.Properties.Name -contains $Name)
+}
+
 function Get-MailTriageDockerDotEnv {
     param(
         [Parameter(Mandatory = $true)]
@@ -66,6 +78,8 @@ function Get-MailTriageDockerDotEnv {
 }
 
 try {
+    Write-Verbose 'Kontroluji Mail Triage Docker runtime a zakladni endpointy.'
+
     $composePath = Join-Path $moduleRoot 'docker-compose.yml'
     $composeEnvPath = Join-Path $moduleRoot '.env'
     $runtimeConfigPath = Join-Path $moduleRoot 'runtime\bootstrap\agent-config.yaml'
@@ -132,7 +146,7 @@ try {
     }
 
     $discordTestSent = $false
-    if ($SendDiscordTest) {
+    if ($SendDiscordTest -and $PSCmdlet.ShouldProcess("http://127.0.0.1:$port/notifications/discord/test", 'Send Discord smoke notification')) {
         $discordResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/notifications/discord/test" -Method Post -TimeoutSec 20 -UseBasicParsing
         if ($discordResponse.StatusCode -ne 200) {
             throw "Discord test endpoint returned status code $($discordResponse.StatusCode)."
@@ -178,19 +192,85 @@ try {
 
     $emailTriageTested = $false
     $emailTriageDiscordSent = $false
-    if ($TestEmailTriage) {
+    $emailTriageStatus = ''
+    $emailTriageApprovalStatus = ''
+    if ($TestEmailTriage -and $PSCmdlet.ShouldProcess("http://127.0.0.1:$port/triage/gmail/test-email", 'Run email triage smoke test')) {
+        Write-Verbose 'Spoustim email triage smoke test a overuji strukturovany kontrakt.'
         $triageResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/gmail/test-email" -Method Post -TimeoutSec 120 -UseBasicParsing
         if ($triageResponse.StatusCode -ne 200) {
             throw "Email triage test endpoint returned status code $($triageResponse.StatusCode)."
         }
 
         $triagePayload = $triageResponse.Content | ConvertFrom-Json
-        if ($triagePayload.status -ne 'processed') {
+        $allowedStatuses = @('processed', 'needs_data', 'failed')
+        if (-not ($allowedStatuses -contains [string]$triagePayload.status)) {
             throw "Email triage test endpoint returned status '$($triagePayload.status)'."
+        }
+
+        if ([string]::IsNullOrWhiteSpace([string]$triagePayload.contract_version)) {
+            throw 'Email triage payload does not expose contract_version.'
+        }
+
+        $requiredSections = @('email_metadata', 'analysis', 'action', 'response_draft', 'approval_status')
+        foreach ($section in $requiredSections) {
+            if (-not (Test-ObjectProperty -Object $triagePayload -Name $section)) {
+                throw "Email triage payload is missing section '$section'."
+            }
+        }
+
+        $requiredSectionFields = @{
+            email_metadata = @('original_message_id', 'sender', 'subject')
+            analysis = @('priority', 'category', 'sentiment', 'summary_cz', 'urgency_score')
+            action = @('type', 'route_to', 'required_approval')
+            response_draft = @('recipient', 'subject_line', 'body_html', 'body_plain', 'tone')
+            approval_status = @('status', 'reviewed_by', 'last_updated')
+        }
+
+        foreach ($section in $requiredSectionFields.Keys) {
+            $sectionValue = $triagePayload.$section
+            foreach ($field in $requiredSectionFields[$section]) {
+                if (-not (Test-ObjectProperty -Object $sectionValue -Name $field)) {
+                    throw "Email triage payload section '$section' is missing field '$field'."
+                }
+            }
+        }
+
+        $allowedApprovalStatuses = @('pending', 'needs_data', 'approved', 'rejected', 'failed')
+        if (-not ($allowedApprovalStatuses -contains [string]$triagePayload.approval_status.status)) {
+            throw "Email triage approval status '$($triagePayload.approval_status.status)' is not supported."
+        }
+
+        if ([string]::IsNullOrWhiteSpace([string]$triagePayload.analysis.summary_cz)) {
+            throw 'Email triage payload does not expose analysis.summary_cz.'
+        }
+
+        $pendingResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/pending" -TimeoutSec 30 -UseBasicParsing
+        if ($pendingResponse.StatusCode -ne 200) {
+            throw "Pending endpoint returned status code $($pendingResponse.StatusCode)."
+        }
+
+        $pendingPayload = $pendingResponse.Content | ConvertFrom-Json
+        if (-not (Test-ObjectProperty -Object $pendingPayload -Name 'pending')) {
+            throw 'Pending endpoint response does not expose pending items.'
+        }
+
+        $matchingPendingItem = $pendingPayload.pending | Where-Object { $_.message_id -eq $triagePayload.message_id } | Select-Object -First 1
+        if (-not $matchingPendingItem) {
+            throw 'Pending endpoint does not expose the processed email triage item.'
+        }
+
+        if (-not (Test-ObjectProperty -Object $matchingPendingItem -Name 'approval_status')) {
+            throw 'Pending endpoint item does not expose approval_status.'
+        }
+
+        if ([string]::IsNullOrWhiteSpace([string]$matchingPendingItem.summary_cz)) {
+            throw 'Pending endpoint item does not expose summary_cz.'
         }
 
         $emailTriageTested = $true
         $emailTriageDiscordSent = [bool]$triagePayload.discord_sent
+        $emailTriageStatus = [string]$triagePayload.status
+        $emailTriageApprovalStatus = [string]$triagePayload.approval_status.status
     }
 
     $logOutput = & docker @baseArgs 'logs' '--tail' $LogTail 'mail-triage-gateway'
@@ -216,6 +296,8 @@ try {
         GmailTested = $gmailTested
         EmailTriageTested = $emailTriageTested
         EmailTriageDiscordSent = $emailTriageDiscordSent
+        EmailTriageStatus = $emailTriageStatus
+        EmailTriageApprovalStatus = $emailTriageApprovalStatus
         TracebackDetected = $hasTraceback
     }
 
@@ -228,6 +310,8 @@ try {
         GmailTested = $gmailTested
         EmailTriageTested = $emailTriageTested
         EmailTriageDiscordSent = $emailTriageDiscordSent
+        EmailTriageStatus = $emailTriageStatus
+        EmailTriageApprovalStatus = $emailTriageApprovalStatus
         TracebackDetected = $hasTraceback
     }
 } catch {

@@ -2,7 +2,8 @@ version: 1
 name: gmail-triage-agent
 description: >-
   Workflow profil pro Gmail triage agenta. Definuje pipeline od prichoziho
-  emailu pres klasifikaci urgence az po vytvoreni akci a oznaceni zpravy.
+  emailu pres klasifikaci urgence az po pripravu schvalovaci akce a draftu
+  odpovedi pro human-in-the-loop workflow.
 
 workflow:
   input:
@@ -45,8 +46,8 @@ workflow:
         title: Zdroje znalosti
         purpose: Dotahuje FAQ a odpovedni sablony z Google Sheets.
       - id: gmail.create_draft
-        title: Vytvoreni konceptu
-        purpose: Zaklada koncept odpovedi v Gmailu.
+        title: Vytvoreni draft kontraktu
+        purpose: Pripravuje approval-ready draft odpovedi v JSON kontraktu.
       - id: telegram.summary
         title: Telegram souhrn
         purpose: Posila operatorovi souhrn nebo urgentni upozorneni.
@@ -60,7 +61,7 @@ workflow:
     steps:
       - id: gmail.add_label
         title: Add label to message
-        purpose: Oznaci email podle vysledku zpracovani.
+        purpose: Oznaci email az po explicitnim schvaleni nebo uzavreni review kroku.
 
 labels:
   processed: Zpracovano AI
@@ -70,3 +71,5 @@ labels:
 notes:
   - Lokalni Gemma 4 ma fungovat pres OpenAI-compatible endpoint.
   - Gmail, Sheets, Telegram a task provider zustavaji v MVP na urovni pripravene konfigurace.
+  - Triage kontrakt vraci sekce email_metadata, analysis, action, response_draft a approval_status.
+  - Pokud chybi externi data pro odpoved, approval_status.status ma byt needs_data.
