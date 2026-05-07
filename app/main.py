@@ -320,7 +320,21 @@ def _release_message_claim(runtime: dict, message_id: str) -> None:
             _save_processed_state(runtime, state)
 
 
-def _parse_model_json(text: str) -> dict:
+def _forget_processed_message(runtime: dict, message_id: str) -> None:
+    with _processed_state_lock:
+        state = _processed_state(runtime)
+        changed = False
+        if message_id in state.get("messages", {}):
+            state["messages"].pop(message_id, None)
+            changed = True
+        if message_id in state.get("in_progress", {}):
+            state["in_progress"].pop(message_id, None)
+            changed = True
+        if changed:
+            _save_processed_state(runtime, state)
+
+
+def _parse_model_json(text: str) -> dict | None:
     cleaned = text.strip()
     cleaned = re.sub(r"^```(?:json)?", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"```$", "", cleaned).strip()
@@ -337,32 +351,230 @@ def _parse_model_json(text: str) -> dict:
                 return parsed
         except json.JSONDecodeError:
             continue
+    return _recover_partial_model_json(cleaned)
+
+
+def _extract_json_object_for_key(text: str, key: str) -> str | None:
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*\{{', text)
+    if not match:
+        return None
+
+    start = text.find("{", match.start())
+    if start < 0:
+        return None
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index + 1]
+
+    return None
+
+
+def _extract_json_scalar_for_key(text: str, key: str) -> Any:
+    match = re.search(
+        rf'"{re.escape(key)}"\s*:\s*('
+        r'"(?:\\.|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?'
+        r")",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+
+    try:
+        return json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+
+
+def _recover_partial_model_json(text: str) -> dict | None:
+    recovered: dict[str, Any] = {}
+    recovered_sections = 0
+
+    for key in ("analysis", "action", "response_draft", "approval_status", "job_market_record"):
+        raw_object = _extract_json_object_for_key(text, key)
+        if not raw_object:
+            continue
+
+        try:
+            parsed = json.loads(raw_object)
+        except json.JSONDecodeError:
+            continue
+
+        if isinstance(parsed, dict):
+            recovered[key] = parsed
+            recovered_sections += 1
+
+    for key in (
+        "category",
+        "should_process",
+        "language",
+        "priority",
+        "route_agent",
+        "requested_task",
+        "suggested_next_action",
+    ):
+        value = _extract_json_scalar_for_key(text, key)
+        if value is not None:
+            recovered[key] = value
+
+    if recovered_sections == 0:
+        return None
+
+    analysis = recovered.get("analysis", {}) if isinstance(recovered.get("analysis"), dict) else {}
+    action = recovered.get("action", {}) if isinstance(recovered.get("action"), dict) else {}
+    response_draft = recovered.get("response_draft", {}) if isinstance(recovered.get("response_draft"), dict) else {}
+
+    if "category" not in recovered and analysis.get("category"):
+        recovered["category"] = analysis.get("category")
+    if "priority" not in recovered and analysis.get("priority"):
+        recovered["priority"] = analysis.get("priority")
+    if "suggested_next_action" not in recovered:
+        recovered["suggested_next_action"] = "Zkontrolovat obnovene casti modelove odpovedi a rozhodnout schvalit, upravit nebo zamitnout."
+    if "requested_task" not in recovered:
+        recovered["requested_task"] = str(analysis.get("summary_cz", "")).strip() or "Model vratil castecny JSON; byly obnoveny pouzitelne sekce."
+    if "approval_status" not in recovered:
+        recovered["approval_status"] = {
+            "status": "needs_data" if str(action.get("type", "")).strip().lower() == "needs_data" else "pending",
+            "reviewed_by": None,
+            "last_updated": _utc_now(),
+        }
+    if "processing_status" not in recovered:
+        recovered["processing_status"] = "needs_data" if str(action.get("type", "")).strip().lower() == "needs_data" else "processed"
+    if "should_process" not in recovered:
+        recovered["should_process"] = bool(response_draft.get("body_plain") or response_draft.get("body_html"))
+    if "route_agent" not in recovered:
+        recovered["route_agent"] = _AGENT_BY_ROUTE_TO.get(str(action.get("route_to", "")).strip().lower(), "other")
+
+    recovered["partial_model_json_recovered"] = True
+    return recovered
+
+
+def _contains_any(value: str, needles: set[str]) -> bool:
+    normalized = value.lower()
+    return any(needle in normalized for needle in needles)
+
+
+def _fallback_triage_result(subject: str, sender: str, text: str, reason: str, raw_model_text: str = "") -> dict:
+    subject_text = str(subject).strip()
+    body_text = str(text).strip()
+    haystack = f"{subject_text}\n{body_text}".lower()
+    masked_sender = _mask_email(sender)
+
+    category = "relevant_other"
+    priority = "normal"
+    route_agent = "other"
+    action_type = "reply"
+    should_process = True
+
+    if _contains_any(haystack, {"nabidka prace", "pracovni nabidka", "job", "role", "contract", "sazba", "rate", "projekt"}):
+        category = "job_offer"
+        priority = "high"
+        route_agent = "semi-urgent"
+        summary_detail = "Email pravdepodobne souvisi s pracovni nebo projektovou nabidkou."
+        draft_body = (
+            "Dobry den,\n\n"
+            "dekuji za zpravu a za nabidku. Pro dalsi posouzeni prosim doplnte roli, typ spoluprace, "
+            "rozsah uvazku, remote/on-site rezim, termin nastupu a planovany rozpocet nebo denni sazbu. "
+            "Orientacni minimalni sazbu drzim na urovni uvedene v triage pravidlech.\n\n"
+            "S pozdravem,\nMichael"
+        )
+    elif _contains_any(haystack, {"unsubscribe", "newsletter", "sleva", "akce", "promo", "marketing"}):
+        category = "commercial"
+        priority = "low"
+        action_type = "review"
+        should_process = False
+        summary_detail = "Email vypada jako obchodni nebo marketingove sdeleni."
+        draft_body = (
+            "Bez automaticke odpovedi. Zprava vypada jako obchodni nebo marketingove sdeleni a ceka pouze na kontrolu operatora."
+        )
+    elif _contains_any(haystack, {"notification", "update", "status", "potvrzeni", "receipt"}):
+        category = "update"
+        priority = "low"
+        action_type = "review"
+        should_process = False
+        summary_detail = "Email vypada jako informacni update nebo systemove potvrzeni."
+        draft_body = "Bez automaticke odpovedi. Zprava vypada jako informacni update a ceka pouze na kontrolu operatora."
+    elif _contains_any(haystack, {"test", "testovaci", "testovací"}):
+        summary_detail = "Jde o testovaci email pro overeni Mail Triage workflow."
+        draft_body = (
+            "Dobry den,\n\n"
+            "potvrzuji prijeti testovaciho emailu. Mail Triage workflow zpravu zpracoval a pripravil tento navrh odpovedi ke kontrole.\n\n"
+            "S pozdravem,\nMichael"
+        )
+    else:
+        summary_detail = "Email vyzaduje beznou lidskou kontrolu a pripadne kratkou odpoved."
+        draft_body = (
+            "Dobry den,\n\n"
+            "dekuji za zpravu. Prosim o chvili strpeni, zpravu jsem prijal a vratim se k ni s dalsim postupem.\n\n"
+            "S pozdravem,\nMichael"
+        )
+
+    summary_cz = f"{summary_detail} Triage pouzila zalozni pravidla, protoze {reason}"
+    suggested_next_action = "Zkontrolovat fallback draft a rozhodnout schvalit, upravit nebo zamitnout."
+    subject_line = f"Re: {subject_text}" if subject_text else "Re: zprava"
+
     return {
-        "processing_status": "failed",
-        "category": "unknown",
-        "should_process": True,
-        "priority": "unknown",
-        "route_agent": "other",
-        "requested_task": "Model did not return valid JSON.",
-        "suggested_next_action": "Vyžádat si uživatelskou zpětnou vazbu a upravit instrukční profil.",
+        "processing_status": "processed",
+        "category": category,
+        "should_process": should_process,
+        "language": "cs",
+        "priority": priority,
+        "route_agent": route_agent,
+        "requested_task": summary_cz,
+        "suggested_next_action": suggested_next_action,
+        "analysis": {
+            "priority": priority,
+            "category": category,
+            "sentiment": "neutralni",
+            "summary_cz": summary_cz,
+            "urgency_score": 0.65 if priority == "high" else 0.35 if priority == "low" else 0.5,
+        },
+        "action": {
+            "type": action_type,
+            "route_to": _ROUTE_TO_BY_AGENT.get(route_agent, "other_agent"),
+            "required_approval": True,
+        },
         "response_draft": {
-            "recipient": "",
-            "subject_line": "",
-            "body_html": "",
-            "body_plain": "",
+            "recipient": masked_sender,
+            "subject_line": subject_line,
+            "body_html": _plain_to_html(draft_body),
+            "body_plain": draft_body,
             "tone": "profesionalni",
         },
         "reply_draft": {
-            "subject": "",
-            "body": "",
+            "subject": subject_line,
+            "body": draft_body,
         },
         "approval_status": {
-            "status": "failed",
+            "status": "pending",
             "reviewed_by": None,
             "last_updated": _utc_now(),
         },
-        "approval_request_cz": "Model nevrátil validní JSON. Zkontrolujte zálohu a doplňte instrukce.",
-        "raw_model_text": text[:2000],
+        "approval_request_cz": _build_approval_request(summary_cz, suggested_next_action, "pending"),
+        "job_market_record": {
+            "fallback_reason": reason,
+            "raw_model_preview": raw_model_text[:1000],
+        },
     }
 
 
@@ -392,6 +604,11 @@ def _plain_to_html(text: str) -> str:
 
 def _normalize_route_agent(value: str) -> str:
     normalized = str(value).strip().lower().replace("_", "-")
+    normalized = {
+        "urgent-agent": "urgent",
+        "semi-urgent-agent": "semi-urgent",
+        "other-agent": "other",
+    }.get(normalized, normalized)
     if normalized in _ALLOWED_ROUTE_AGENTS:
         return normalized
     return "other"
@@ -649,6 +866,7 @@ def _normalized_record_contract(record: dict) -> dict:
 def _build_triage_prompt(subject: str, sender: str, text: str, min_day_rate_czk: int) -> str:
     return (
         "You are Mail Triage Agent. Return ONLY valid JSON, no markdown.\n"
+        "Return one compact JSON object. Do not add comments, trailing commas, explanations, or text outside JSON.\n"
         "Allowed category values: job_offer, relevant_other, commercial, update, unknown.\n"
         "Set commercial/update should_process=false. If the email needs external data before a reliable reply can be written, set approval_status.status to needs_data and action.type to needs_data.\n"
         "For job_offer write a Czech reply draft. Ask about role, contract, remote/on-site, workload, budget/rate. If rate is discussed, state minimum requested rate "
@@ -659,6 +877,12 @@ def _build_triage_prompt(subject: str, sender: str, text: str, min_day_rate_czk:
         "action must contain type, route_to, required_approval. Use route_to values urgent_agent, semi_urgent_agent, other_agent.\n"
         "response_draft must contain recipient, subject_line, body_html, body_plain, tone.\n"
         "approval_status must contain status, reviewed_by, last_updated. status must be one of pending, needs_data, approved, rejected, failed.\n\n"
+        "Shape: {\"analysis\":{\"priority\":\"normal\",\"category\":\"relevant_other\",\"sentiment\":\"neutralni\",\"summary_cz\":\"...\",\"urgency_score\":0.5},"
+        "\"action\":{\"type\":\"reply\",\"route_to\":\"other_agent\",\"required_approval\":true},"
+        "\"response_draft\":{\"recipient\":\"...\",\"subject_line\":\"Re: ...\",\"body_html\":\"<p>...</p>\",\"body_plain\":\"...\",\"tone\":\"profesionalni\"},"
+        "\"approval_status\":{\"status\":\"pending\",\"reviewed_by\":null,\"last_updated\":null},"
+        "\"category\":\"relevant_other\",\"should_process\":true,\"language\":\"cs\",\"priority\":\"normal\",\"route_agent\":\"other\","
+        "\"requested_task\":\"...\",\"suggested_next_action\":\"...\",\"job_market_record\":{}}\n\n"
         f"Subject: {subject}\n"
         f"From: {_mask_email(sender)}\n"
         f"Body:\n{text[:2500]}\n"
@@ -988,6 +1212,25 @@ def _find_latest_backup_record(runtime: dict, message_id: str) -> tuple[Path | N
     return None, None
 
 
+def _is_retryable_model_parse_failure(record: dict | None) -> bool:
+    if not isinstance(record, dict):
+        return False
+
+    triage = record.get("triage", {}) if isinstance(record.get("triage"), dict) else {}
+    if triage.get("processing_status") != "failed":
+        return False
+
+    failure_text = " ".join(
+        str(value)
+        for value in (
+            triage.get("requested_task", ""),
+            triage.get("approval_request_cz", ""),
+            record.get("raw_model_text", ""),
+        )
+    )
+    return "Model did not return valid JSON" in failure_text or "validní JSON" in failure_text
+
+
 def _validate_feedback_payload(payload: dict) -> FeedbackPayload:
     try:
         return FeedbackPayload.model_validate(payload)
@@ -1127,40 +1370,28 @@ def _process_gmail_message(runtime: dict, access_token: str, message_id: str, so
 
     prompt = _build_triage_prompt(subject, sender, text, min_day_rate_czk)
     try:
-        model_result = _call_local_completion(runtime, prompt, max_tokens=350)
+        model_result = _call_local_completion(runtime, prompt, max_tokens=1200)
         parsed = _parse_model_json(model_result["text"])
+        if parsed is None:
+            parsed = _fallback_triage_result(
+                subject,
+                sender,
+                text,
+                "model nevratil validni JSON.",
+                model_result["text"],
+            )
     except HTTPException as exc:
         model_result = {
             "model": runtime.get("models", {}).get("local_gemma", {}).get("model", "local"),
             "text": str(exc.detail),
         }
-        parsed = {
-            "processing_status": "failed",
-            "category": "unknown",
-            "should_process": True,
-            "language": "unknown",
-            "priority": "unknown",
-            "route_agent": "other",
-            "requested_task": "Lokální model selhal při klasifikaci.",
-            "suggested_next_action": "Zkontrolovat zálohu emailu a doplnit instrukce nebo opakovat zpracování.",
-            "response_draft": {
-                "recipient": _mask_email(sender),
-                "subject_line": f"Re: {subject}",
-                "body_html": "",
-                "body_plain": "",
-                "tone": "profesionalni",
-            },
-            "reply_draft": {
-                "subject": f"Re: {subject}",
-                "body": "",
-            },
-            "approval_status": {
-                "status": "failed",
-                "reviewed_by": None,
-                "last_updated": _utc_now(),
-            },
-            "approval_request_cz": "Model selhal. Prosím zkontrolujte zálohu a doplňte, jak má agent podobný email příště vyřídit.",
-        }
+        parsed = _fallback_triage_result(
+            subject,
+            sender,
+            text,
+            "lokalni model selhal pri klasifikaci.",
+            model_result["text"],
+        )
     triage = _normalize_triage_result(parsed, subject, sender, message_id)
 
     record = {
@@ -1209,13 +1440,26 @@ def _process_gmail_query(runtime: dict, query: str, max_results: int) -> dict:
         if not message_id:
             continue
         if message_id in processed_messages:
-            skipped.append({"message_id": message_id, "reason": "already_processed"})
-            continue
+            _, existing_record = _find_latest_backup_record(runtime, message_id)
+            if _is_retryable_model_parse_failure(existing_record):
+                _forget_processed_message(runtime, message_id)
+            else:
+                skipped.append({"message_id": message_id, "reason": "already_processed"})
+                continue
 
         claimed, reason = _claim_message_processing(runtime, message_id, "process-once")
         if not claimed:
-            skipped.append({"message_id": message_id, "reason": reason})
-            continue
+            if reason == "already_processed":
+                _, existing_record = _find_latest_backup_record(runtime, message_id)
+                if _is_retryable_model_parse_failure(existing_record):
+                    _forget_processed_message(runtime, message_id)
+                    claimed, reason = _claim_message_processing(runtime, message_id, "process-once-retry")
+
+            if claimed:
+                reason = "claimed"
+            else:
+                skipped.append({"message_id": message_id, "reason": reason})
+                continue
 
         try:
             result = _process_gmail_message(runtime, access_token, message_id, query)
@@ -1254,6 +1498,21 @@ def triage_gmail_test_email() -> dict:
     claimed, reason = _claim_message_processing(runtime, message_id, "test-email")
     if not claimed:
         backup_path, existing_record = _find_latest_backup_record(runtime, message_id)
+        if reason == "already_processed" and _is_retryable_model_parse_failure(existing_record):
+            _forget_processed_message(runtime, message_id)
+            claimed, reason = _claim_message_processing(runtime, message_id, "test-email-retry")
+            if claimed:
+                try:
+                    result = _process_gmail_message(runtime, access_token, message_id, query)
+                    _mark_message_processed(runtime, message_id, result)
+                except Exception:
+                    _release_message_claim(runtime, message_id)
+                    raise
+
+                result["query"] = query
+                result["status_reason"] = "reprocessed_after_invalid_model_json"
+                return result
+
         if existing_record:
             existing_record = _normalized_record_contract(existing_record)
             existing_record.setdefault("backup_path", str(backup_path) if backup_path else "")

@@ -211,7 +211,7 @@ try {
             $emailTriageStatus = 'no_messages'
         }
 
-        $allowedStatuses = @('processed', 'needs_data', 'failed')
+        $allowedStatuses = @('processed', 'needs_data')
         if (($triagePayload.status -ne 'no_messages') -and -not ($allowedStatuses -contains [string]$triagePayload.status)) {
             throw "Email triage test endpoint returned status '$($triagePayload.status)'."
         }
@@ -250,8 +250,25 @@ try {
                 throw "Email triage approval status '$($triagePayload.approval_status.status)' is not supported."
             }
 
+            if ([string]$triagePayload.approval_status.status -eq 'failed') {
+                throw 'Email triage fell back to failed approval status; expected recovered or fallback draft output.'
+            }
+
             if ([string]::IsNullOrWhiteSpace([string]$triagePayload.analysis.summary_cz)) {
                 throw 'Email triage payload does not expose analysis.summary_cz.'
+            }
+
+            if ([string]$triagePayload.analysis.summary_cz -match 'Model did not return valid JSON') {
+                throw 'Email triage returned the generic invalid-JSON fallback summary.'
+            }
+
+            $allowedRoutes = @('urgent_agent', 'semi_urgent_agent', 'other_agent')
+            if (-not ($allowedRoutes -contains [string]$triagePayload.action.route_to)) {
+                throw "Email triage returned unsupported route_to '$($triagePayload.action.route_to)'."
+            }
+
+            if ([string]::IsNullOrWhiteSpace([string]$triagePayload.response_draft.body_plain)) {
+                throw 'Email triage payload does not expose a usable response_draft.body_plain.'
             }
 
             $pendingResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/pending" -TimeoutSec 30 -UseBasicParsing

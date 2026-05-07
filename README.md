@@ -148,6 +148,18 @@ Approval workflow zustava bezpecny: runtime stale nic neodesila. Draft je jen
 pripraven pro dalsi vrstvu, napr. Discord bot nebo web UI, ktera muze nabidnout
 akce `schvalit`, `upravit` nebo `zamitnout`.
 
+## Invalid JSON recovery
+
+Lokalni model muze vratit orezany nebo jinak nevalidni JSON. Runtime proto
+nejprve zkousi obnovit kompletni sekce `analysis`, `action`, `response_draft`
+a `approval_status` z castecneho vystupu. Pokud nejde obnovit zadna pouzitelna
+sekce, vytvori deterministicky fallback kontrakt s `status=processed`,
+`approval_status.status=pending` a neprazdnym `response_draft.body_plain`.
+
+Discord notifikace tak nema padat na genericky tvar `failed/unknown` se
+souhrnem `Model did not return valid JSON`. Smoke test `-TestEmailTriage`
+tento genericky fallback povazuje za chybu.
+
 ## Co vyplnit pred prvnim spustenim
 
 1. Zkopirujte `mail-triage-docker/.env.example` na `mail-triage-docker/.env`.
