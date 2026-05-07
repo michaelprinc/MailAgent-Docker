@@ -1,4 +1,5 @@
-graph LR
+```mermaid
+flowchart LR
     %% Definice stylů
     classDef trigger fill:#fce4ec,stroke:#880e4f,stroke-width:2px;
     classDef process fill:#e3f2fd,stroke:#0d47a1,stroke-width:1px;
@@ -27,7 +28,9 @@ graph LR
 
     %% Fáze 4: Akce a Nástroje
     subgraph Action_Phase [Fáze 4: Exekuce a výstupy]
-        A1 & A2 & A3 --> AI_Main{{"Hlavní Agent<br/>(Gemma 4 E4B)"}}
+        A1 --> AI_Main{{"Hlavní Agent<br/>(Gemma 4 26B A4B)"}}
+        A2 --> AI_Main
+        A3 --> AI_Main
         
         AI_Main --> Tool1[Discord: Oznámení]
         AI_Main --> Tool2[Gmail: Vytvořit koncept]
@@ -43,3 +46,4 @@ graph LR
     class P1,P2,P3,P4 process;
     class AI1,AI_Main,A1,A2,A3 ai;
     class Tool1,Tool2,Tool3,Tool4,S1 tool;
+```
