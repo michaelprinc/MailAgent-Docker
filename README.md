@@ -11,6 +11,8 @@ MVP v tomto repozitari zamerne resi pripraveny runtime scaffold:
 - health endpoint a konfigurační skeleton pro dalsi implementaci integraci
 - automaticky Gmail polling v bezpecnem approval-first rezimu
 - lokalni zalohy emailu, triage vysledku a navrhu odpovedi
+- volitelne Discord GUI schvalovani pres bot tlacitka a modal pro upravu draftu
+- PoC finalizace schvalene odpovedi ulozenim do Gmail drafts misto odeslani
 - MemPalace ingest vystup pro analyzu pracovnich nabidek
 
 ## Struktura modulu
@@ -47,8 +49,9 @@ workspace-local MemPalace ingest cesty:
 infra-local/mempalace-data/palaces/job-market-analysis/import/mail-triage/job-offers.jsonl
 ```
 
-Tento runtime zatim emaily neposila. Vytvari navrh odpovedi a zada operatora o
-schvaleni nebo aktualizaci instrukci.
+Tento runtime v PoC rezimu emaily neposila. Vytvari navrh odpovedi, zada
+operatora o schvaleni nebo upravu a po schvaleni ulozi odpoved jako Gmail
+koncept.
 
 ## Vystupni kontrakt triage
 
@@ -144,9 +147,15 @@ Pri validnim feedbacku runtime:
 - aktualizuje nejnovejsi backup dane zpravy o `latest_feedback`, `approval_status`
    a pripadne upraveny `response_draft`
 
-Approval workflow zustava bezpecny: runtime stale nic neodesila. Draft je jen
-pripraven pro dalsi vrstvu, napr. Discord bot nebo web UI, ktera muze nabidnout
-akce `schvalit`, `upravit` nebo `zamitnout`.
+Approval workflow zustava bezpecny: runtime stale nic neodesila. Pokud je
+zapnuty Discord bot approval rezim, zprava v kanalu obsahuje tlacitka:
+
+- `Schvalit a vytvorit koncept` - ulozi aktualni draft do Gmail drafts
+- `Upravit` - otevre Discord modal, ulozi upraveny draft a vytvori Gmail draft
+- `Zamitnout` - zapise feedback a Gmail draft nevytvori
+
+Webhook-only Discord konfigurace zustava jako textovy fallback, ale neumoznuje
+skutecne Discord GUI interakce.
 
 ## Invalid JSON recovery
 
@@ -167,7 +176,8 @@ tento genericky fallback povazuje za chybu.
    - Gmail OAuth hodnoty: `MAIL_TRIAGE_GMAIL_CLIENT_ID`, `MAIL_TRIAGE_GMAIL_CLIENT_SECRET`, `MAIL_TRIAGE_GMAIL_REFRESH_TOKEN`
    - Google Sheets: `MAIL_TRIAGE_GOOGLE_SHEETS_*`
    - OpenAI a Gemini: `MAIL_TRIAGE_OPENAI_API_KEY`, `MAIL_TRIAGE_GEMINI_API_KEY`
-   - Discord webhook: `MAIL_TRIAGE_DISCORD_ENABLED`, `MAIL_TRIAGE_DISCORD_WEBHOOK_URL`, `MAIL_TRIAGE_DISCORD_USERNAME`
+   - Discord webhook fallback: `MAIL_TRIAGE_DISCORD_ENABLED`, `MAIL_TRIAGE_DISCORD_WEBHOOK_URL`, `MAIL_TRIAGE_DISCORD_USERNAME`
+   - Discord approval GUI: `MAIL_TRIAGE_DISCORD_APPROVALS_ENABLED=true`, `MAIL_TRIAGE_DISCORD_BOT_TOKEN`, `MAIL_TRIAGE_DISCORD_CHANNEL_ID`
    - Telegram, pokud ho chcete paralelne pouzit: `MAIL_TRIAGE_TELEGRAM_*`
    - Task provider: `MAIL_TRIAGE_TASK_*`
 3. Pokud chcete pouzit lokalni Gemma 4, ponechte nebo upravte:
@@ -206,6 +216,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -SendDiscordTest -Verbose
 ```
+
+   Pokud je zapnuty bot approval rezim, stejny smoke test posle test zpravu
+   pres bot token do nastaveneho kanalu misto webhooku.
 
    Volitelne otestujte i lokalni OpenAI-compatible model endpoint:
 
@@ -263,6 +276,7 @@ http://localhost:8742/triage/gmail/test-email
 http://localhost:8742/triage/gmail/process-once
 http://localhost:8742/triage/status
 http://localhost:8742/triage/pending
+http://localhost:8742/triage/decision/{message_id}
 ```
 
 ## Model modes
@@ -282,4 +296,4 @@ http://localhost:8742/triage/pending
 
 ## Poznamka k MVP
 
-Aktualni runtime jeste neposila realne pozadavky na Gmail, Google Sheets, Telegram ani task provider. Discord ma pouze explicitni testovaci webhook endpoint pro smoke test notifikaci. Zbytek integraci pripravi konfigurovany skeleton, health checky a strukturu workflow, aby slo dalsi implementaci delat iterativne bez michani secrets, Docker runtime a business logiky.
+Aktualni runtime neodesila emaily. V PoC rezimu po schvaleni uklada odpoved do Gmail drafts a stale ponechava Google Sheets, Telegram a task provider jako konfigurovany skeleton pro dalsi iterace.

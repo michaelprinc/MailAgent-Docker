@@ -32,18 +32,21 @@ flowchart LR
         A2 --> AI_Main
         A3 --> AI_Main
         
-        AI_Main --> Tool1[Discord: Oznámení]
-        AI_Main --> Tool2[Gmail: Vytvořit koncept]
+        AI_Main --> Tool1[Discord: Schvalovaci GUI]
+        Tool1 --> Tool1A{Operator}
+        Tool1A -->|Schvalit| Tool2[Gmail: Vytvorit koncept]
+        Tool1A -->|Upravit modal| Tool2
+        Tool1A -->|Zamitnout| Tool5[Feedback log]
         AI_Main --> Tool3[Task Manager: Nový úkol]
         AI_Main --> Tool4[(Google Sheets: Logování)]
     end
 
     %% Finální krok
-    AI_Main --> P4[Gmail: Přidat štítek]
+    Tool2 --> P4[Gmail: Přidat štítek]
     
     %% Přiřazení tříd
     class T1 trigger;
     class P1,P2,P3,P4 process;
     class AI1,AI_Main,A1,A2,A3 ai;
-    class Tool1,Tool2,Tool3,Tool4,S1 tool;
+    class Tool1,Tool1A,Tool2,Tool3,Tool4,Tool5,S1 tool;
 ```

@@ -48,6 +48,12 @@ workflow:
       - id: draft.prepare_contract
         title: Vytvoreni draft kontraktu
         purpose: Pripravuje approval-ready draft odpovedi v JSON kontraktu.
+      - id: discord.approval
+        title: Discord approval GUI
+        purpose: Posila operatorovi zpravu s tlacitky Schvalit, Upravit a Zamitnout; uprava probiha pres Discord modal.
+      - id: gmail.draft_poc
+        title: Gmail PoC koncept
+        purpose: Po schvaleni nebo uprave ulozi odpoved jako Gmail draft misto odeslani emailu.
       - id: telegram.summary
         title: Telegram souhrn
         purpose: Posila operatorovi souhrn nebo urgentni upozorneni.
@@ -61,7 +67,7 @@ workflow:
     steps:
       - id: review.close_case
         title: Uzavreni review kroku
-        purpose: Uzavira review flow a teprve potom umozni navazujici mutace mimo MVP runtime.
+        purpose: Uzavira review flow; v PoC rezimu je finalni akce ulozeni Gmail konceptu, ne odeslani emailu.
 
 labels:
   processed: Zpracovano AI
@@ -71,5 +77,6 @@ labels:
 notes:
   - Lokalni Gemma 4 ma fungovat pres OpenAI-compatible endpoint.
   - Gmail, Sheets, Telegram a task provider zustavaji v MVP na urovni pripravene konfigurace.
+  - Discord approval bot je volitelny nad ramec webhook fallbacku a vyzaduje bot token plus channel ID.
   - Triage kontrakt vraci sekce email_metadata, analysis, action, response_draft a approval_status.
   - Pokud chybi externi data pro odpoved, approval_status.status ma byt needs_data.

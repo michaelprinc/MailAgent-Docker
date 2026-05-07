@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime, timezone
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid, parseaddr
 import html
 import json
 from pathlib import Path
@@ -28,6 +31,8 @@ app = FastAPI(
 _worker_started = False
 _worker_lock = threading.Lock()
 _processed_state_lock = threading.Lock()
+_discord_bot_started = False
+_discord_bot_lock = threading.Lock()
 
 _CONTRACT_VERSION = "2.0"
 _ALLOWED_CATEGORIES = {"job_offer", "relevant_other", "commercial", "update", "unknown"}
@@ -86,6 +91,15 @@ class FeedbackPayload(BaseModel):
         return self
 
 
+class DecisionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    decision: Literal["approved", "rejected", "needs_data", "revise_draft"]
+    operator_notes: str = Field(default="Operator decision from approval workflow.", max_length=4000)
+    reviewed_by: str = Field(default="operator", min_length=1, max_length=120)
+    draft_edits: FeedbackDraftEdits = Field(default_factory=FeedbackDraftEdits)
+
+
 def _load_bundle_or_raise() -> dict:
     try:
         return load_runtime_bundle()
@@ -136,6 +150,16 @@ def send_discord_test_notification() -> dict:
     if not discord.get("enabled", False):
         raise HTTPException(status_code=400, detail="Discord integration is disabled.")
 
+    if _discord_approvals_enabled(discord):
+        channel_id = str(discord.get("channel_id", "")).strip()
+        _discord_api_request(
+            discord,
+            "POST",
+            f"/channels/{quote(channel_id, safe='')}/messages",
+            {"content": "Mail Triage Agent test notification: Discord bot approvals are connected."},
+        )
+        return {"status": "sent", "mode": "bot_channel"}
+
     webhook_url = str(discord.get("webhook_url", "")).strip()
     if not webhook_url:
         raise HTTPException(status_code=400, detail="Discord webhook URL is not configured.")
@@ -165,7 +189,7 @@ def send_discord_test_notification() -> dict:
     if status_code not in (200, 204):
         raise HTTPException(status_code=502, detail=f"Discord webhook returned {status_code}.")
 
-    return {"status": "sent"}
+    return {"status": "sent", "mode": "webhook"}
 
 
 def _send_discord_message(discord: dict, content: str) -> bool:
@@ -195,6 +219,128 @@ def _send_discord_message(discord: dict, content: str) -> bool:
             return response.status in (200, 204)
     except (HTTPError, URLError):
         return False
+
+
+def _discord_approvals_enabled(discord: dict) -> bool:
+    return (
+        bool(discord.get("enabled", False))
+        and bool(discord.get("approvals_enabled", False))
+        and bool(str(discord.get("bot_token", "")).strip())
+        and bool(str(discord.get("channel_id", "")).strip())
+    )
+
+
+def _discord_api_request(discord: dict, method: str, path: str, payload: dict | None = None) -> dict:
+    bot_token = str(discord.get("bot_token", "")).strip()
+    if not bot_token:
+        raise HTTPException(status_code=400, detail="Discord bot token is not configured.")
+
+    data = None
+    headers = {
+        "Authorization": f"Bot {bot_token}",
+        "User-Agent": "WireGuard-Mail-Triage-Agent/0.1",
+    }
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = Request(f"https://discord.com/api/v10{path}", data=data, headers=headers, method=method)
+    try:
+        with urlopen(request, timeout=20) as response:
+            body = response.read().decode("utf-8", "replace")
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise HTTPException(status_code=502, detail=f"Discord API returned {exc.code}: {detail}") from exc
+    except URLError as exc:
+        raise HTTPException(status_code=502, detail=f"Discord API request failed: {exc.reason}") from exc
+
+    if not body:
+        return {}
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return {"raw": body}
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def _discord_button_components(disabled: bool = False) -> list[dict]:
+    return [
+        {
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 3,
+                    "label": "Schvalit a vytvorit koncept",
+                    "custom_id": "mail_triage:approve",
+                    "disabled": disabled,
+                },
+                {
+                    "type": 2,
+                    "style": 1,
+                    "label": "Upravit",
+                    "custom_id": "mail_triage:revise",
+                    "disabled": disabled,
+                },
+                {
+                    "type": 2,
+                    "style": 4,
+                    "label": "Zamitnout",
+                    "custom_id": "mail_triage:reject",
+                    "disabled": disabled,
+                },
+            ],
+        }
+    ]
+
+
+def _format_discord_field(value: Any, limit: int = 1024) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "-"
+    return text[: limit - 3] + "..." if len(text) > limit else text
+
+
+def _send_discord_approval_message(discord: dict, record: dict) -> tuple[bool, dict]:
+    if not _discord_approvals_enabled(discord):
+        return False, {}
+
+    channel_id = str(discord.get("channel_id", "")).strip()
+    triage = record.get("triage", {}) if isinstance(record.get("triage"), dict) else {}
+    analysis = triage.get("analysis", {}) if isinstance(triage.get("analysis"), dict) else {}
+    action = triage.get("action", {}) if isinstance(triage.get("action"), dict) else {}
+    approval_status = triage.get("approval_status", {}) if isinstance(triage.get("approval_status"), dict) else {}
+    draft = triage.get("response_draft", {}) if isinstance(triage.get("response_draft"), dict) else {}
+
+    embed = {
+        "title": _format_discord_field(record.get("subject"), 256),
+        "description": _format_discord_field(analysis.get("summary_cz", triage.get("requested_task", "")), 2048),
+        "color": 0x2F80ED,
+        "fields": [
+            {"name": "Od", "value": _format_discord_field(record.get("from"), 256), "inline": True},
+            {"name": "Kategorie", "value": _format_discord_field(analysis.get("category", triage.get("category")), 128), "inline": True},
+            {"name": "Priorita", "value": _format_discord_field(analysis.get("priority", triage.get("priority")), 128), "inline": True},
+            {"name": "Route", "value": _format_discord_field(action.get("route_to", triage.get("route_agent")), 128), "inline": True},
+            {"name": "Approval", "value": _format_discord_field(approval_status.get("status"), 128), "inline": True},
+            {"name": "Message ID", "value": _format_discord_field(record.get("message_id"), 128), "inline": True},
+            {"name": "Predmet konceptu", "value": _format_discord_field(draft.get("subject_line"), 256), "inline": False},
+            {"name": "Text konceptu", "value": _format_discord_field(draft.get("body_plain"), 1024), "inline": False},
+        ],
+        "footer": {"text": f"mail_triage_message_id={record.get('message_id')}"},
+        "timestamp": record.get("processed_at") or _utc_now(),
+    }
+    payload = {
+        "content": "Mail Triage Agent ceka na rozhodnuti operatora.",
+        "embeds": [embed],
+        "components": _discord_button_components(),
+    }
+    response = _discord_api_request(discord, "POST", f"/channels/{quote(channel_id, safe='')}/messages", payload)
+    return True, {
+        "mode": "bot_components",
+        "channel_id": channel_id,
+        "message_id": response.get("id"),
+        "sent_at": _utc_now(),
+    }
 
 
 def _utc_now() -> str:
@@ -845,6 +991,8 @@ def _public_triage_response(record: dict) -> dict:
         "backup_path": record.get("backup_path", ""),
         "mempalace_market_path": record.get("mempalace_market_path", ""),
         "discord_sent": bool(record.get("discord_sent", False)),
+        "discord_message": record.get("discord_message", {}),
+        "gmail_draft": record.get("gmail_draft", {}),
         "draft_preview": str(response_draft.get("body_plain", ""))[:500],
         "summary_cz": analysis.get("summary_cz", ""),
     }
@@ -1122,6 +1270,34 @@ def _gmail_api_get(access_token: str, url: str) -> dict:
         raise HTTPException(status_code=502, detail="Gmail API returned invalid JSON.") from exc
 
 
+def _gmail_api_post(access_token: str, url: str, payload: dict) -> dict:
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "User-Agent": "WireGuard-Mail-Triage-Agent/0.1",
+        },
+        method="POST",
+    )
+
+    try:
+        with urlopen(request, timeout=30) as response:
+            body = response.read().decode("utf-8", "replace")
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise HTTPException(status_code=502, detail=f"Gmail API returned {exc.code}: {detail}") from exc
+    except URLError as exc:
+        raise HTTPException(status_code=502, detail=f"Gmail API request failed: {exc.reason}") from exc
+
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail="Gmail API returned invalid JSON.") from exc
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
 def _message_header(message: dict, name: str) -> str:
     headers = message.get("payload", {}).get("headers", [])
     for header in headers:
@@ -1171,6 +1347,15 @@ def _mask_email(value: str) -> str:
     return f"{local[:2]}***@{domain}"
 
 
+def _extract_email_address(value: str) -> str:
+    parsed = parseaddr(str(value or ""))[1].strip()
+    if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", parsed):
+        return parsed
+
+    match = re.search(r"([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})", str(value or ""), re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
 def _list_gmail_messages(access_token: str, query: str, max_results: int) -> list[dict]:
     list_url = (
         "https://gmail.googleapis.com/gmail/v1/users/me/messages"
@@ -1210,6 +1395,68 @@ def _find_latest_backup_record(runtime: dict, message_id: str) -> tuple[Path | N
             return path, record
 
     return None, None
+
+
+def _build_gmail_draft_raw_message(record: dict, response_draft: dict) -> str:
+    recipient = _extract_email_address(str(record.get("from_raw") or record.get("from") or response_draft.get("recipient", "")))
+    if not recipient:
+        raise HTTPException(status_code=400, detail="Cannot create Gmail draft because the original sender address is unavailable.")
+
+    subject = str(response_draft.get("subject_line", "")).strip() or f"Re: {record.get('subject', 'zprava')}"
+    body_plain = str(response_draft.get("body_plain", "")).strip()
+    body_html = str(response_draft.get("body_html", "")).strip()
+    if not body_plain and not body_html:
+        raise HTTPException(status_code=400, detail="Cannot create Gmail draft because response_draft is empty.")
+
+    message = EmailMessage()
+    message["To"] = recipient
+    message["Subject"] = subject
+    message["Date"] = formatdate(localtime=False)
+    message["Message-ID"] = make_msgid(domain="mail-triage.local")
+
+    original_message_id = str(record.get("rfc822_message_id", "")).strip()
+    if original_message_id:
+        message["In-Reply-To"] = original_message_id
+        message["References"] = original_message_id
+
+    if body_plain:
+        message.set_content(body_plain)
+        if body_html:
+            message.add_alternative(body_html, subtype="html")
+    else:
+        message.set_content(re.sub(r"(?s)<[^>]+>", " ", body_html).strip() or " ")
+        message.add_alternative(body_html, subtype="html")
+
+    return base64.urlsafe_b64encode(message.as_bytes()).decode("ascii").rstrip("=")
+
+
+def _create_gmail_draft_for_record(runtime: dict, record: dict) -> dict:
+    existing_draft = record.get("gmail_draft", {}) if isinstance(record.get("gmail_draft"), dict) else {}
+    if existing_draft.get("status") == "created" and existing_draft.get("draft_id"):
+        return existing_draft
+
+    triage = record.get("triage", {}) if isinstance(record.get("triage"), dict) else {}
+    response_draft = triage.get("response_draft", {}) if isinstance(triage.get("response_draft"), dict) else {}
+    gmail = runtime.get("integrations", {}).get("gmail", {})
+    access_token = _exchange_gmail_refresh_token(gmail)
+    message_payload: dict[str, Any] = {"raw": _build_gmail_draft_raw_message(record, response_draft)}
+    thread_id = str(record.get("thread_id", "")).strip()
+    if thread_id:
+        message_payload["threadId"] = thread_id
+
+    result = _gmail_api_post(
+        access_token,
+        "https://gmail.googleapis.com/gmail/v1/users/me/drafts",
+        {"message": message_payload},
+    )
+    return {
+        "status": "created",
+        "mode": "poc_gmail_draft",
+        "draft_id": result.get("id"),
+        "message_id": (result.get("message") or {}).get("id") if isinstance(result.get("message"), dict) else None,
+        "thread_id": (result.get("message") or {}).get("threadId") if isinstance(result.get("message"), dict) else thread_id,
+        "created_at": _utc_now(),
+    }
 
 
 def _is_retryable_model_parse_failure(record: dict | None) -> bool:
@@ -1307,6 +1554,74 @@ def _apply_feedback_to_record(record: dict, feedback_payload: FeedbackPayload, f
     return normalized
 
 
+def _record_operator_decision(
+    runtime: dict,
+    message_id: str,
+    decision: Literal["approved", "rejected", "needs_data", "revise_draft"],
+    reviewed_by: str,
+    operator_notes: str,
+    draft_edits: dict[str, str] | None = None,
+    create_gmail_draft: bool = True,
+) -> dict:
+    backup_path, existing_record = _find_latest_backup_record(runtime, message_id)
+    if not backup_path or not existing_record:
+        raise HTTPException(status_code=404, detail=f"No triage backup was found for message_id '{message_id}'.")
+
+    normalized_record = _normalized_record_contract(existing_record)
+    triage = normalized_record.get("triage", {}) if isinstance(normalized_record.get("triage"), dict) else {}
+    analysis = triage.get("analysis", {}) if isinstance(triage.get("analysis"), dict) else {}
+    category = _normalize_category(str(analysis.get("category", triage.get("category", "unknown"))))
+    feedback_payload = FeedbackPayload(
+        contract_version="1.0",
+        decision=decision,
+        corrected_category=category,
+        operator_notes=operator_notes,
+        reviewed_by=reviewed_by,
+        draft_edits=FeedbackDraftEdits.model_validate(draft_edits or {}),
+    )
+
+    feedback_dir = Path(str(_automation_config(runtime).get("feedback_dir", "/workspace/mail-triage-docker/runtime/feedback")))
+    created_at = _utc_now()
+    feedback_record = {
+        "created_at": created_at,
+        "message_id": message_id,
+        "feedback": feedback_payload.model_dump(mode="json"),
+    }
+    feedback_path = feedback_dir / f"{_safe_filename(message_id)}_{_safe_filename(created_at)}.json"
+    _write_json_file(feedback_path, feedback_record)
+
+    updated_record = _apply_feedback_to_record(normalized_record, feedback_payload, feedback_path, created_at)
+    draft_result: dict[str, Any] | None = None
+    if create_gmail_draft and decision == "approved":
+        draft_result = _create_gmail_draft_for_record(runtime, updated_record)
+        updated_record["gmail_draft"] = draft_result
+        updated_triage = updated_record.get("triage", {}) if isinstance(updated_record.get("triage"), dict) else {}
+        updated_triage["suggested_next_action"] = "PoC rezim vytvoril Gmail koncept misto odeslani odpovedi."
+        updated_record["triage"] = updated_triage
+
+    _write_json_file(backup_path, updated_record)
+
+    profile_path = Path(str(_automation_config(runtime).get("instruction_profile_path", "/workspace/mail-triage-docker/runtime/instructions/profile.md")))
+    profile_path.parent.mkdir(parents=True, exist_ok=True)
+    with profile_path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"\n## Feedback {feedback_record['created_at']} - {message_id}\n\n")
+        handle.write("```json\n")
+        handle.write(json.dumps(feedback_record["feedback"], ensure_ascii=False, indent=2))
+        handle.write("\n```\n")
+
+    return {
+        "status": "processed",
+        "message_id": message_id,
+        "decision": decision,
+        "feedback_path": str(feedback_path),
+        "instruction_profile_path": str(profile_path),
+        "backup_path": str(backup_path),
+        "gmail_draft": draft_result or updated_record.get("gmail_draft", {}),
+        "approval_status": updated_record.get("triage", {}).get("approval_status", {}),
+        "response_draft": updated_record.get("triage", {}).get("response_draft", {}),
+    }
+
+
 def _write_mempalace_market_record(runtime: dict, record: dict) -> Path | None:
     triage = record.get("triage", {})
     if triage.get("category") != "job_offer":
@@ -1365,6 +1680,7 @@ def _process_gmail_message(runtime: dict, access_token: str, message_id: str, so
     subject = _message_header(message, "Subject")
     sender = _message_header(message, "From")
     date_value = _message_header(message, "Date")
+    rfc822_message_id = _message_header(message, "Message-ID")
     text = _extract_message_text(message.get("payload", {}))
     min_day_rate_czk = int(_automation_config(runtime).get("min_day_rate_czk", 8000) or 8000)
 
@@ -1404,6 +1720,7 @@ def _process_gmail_message(runtime: dict, access_token: str, message_id: str, so
         "from": _mask_email(sender),
         "from_raw": sender,
         "date": date_value,
+        "rfc822_message_id": rfc822_message_id,
         "body": text,
         "snippet": message.get("snippet"),
         "model": model_result["model"],
@@ -1419,8 +1736,12 @@ def _process_gmail_message(runtime: dict, access_token: str, message_id: str, so
         record["mempalace_market_path"] = str(mempalace_path)
         _write_json_file(backup_path, record)
 
-    discord_sent = _send_discord_message(discord, _format_triage_discord(record))
+    discord_sent, discord_message = _send_discord_approval_message(discord, record)
+    if not discord_sent:
+        discord_sent = _send_discord_message(discord, _format_triage_discord(record))
+        discord_message = {"mode": "webhook_text"} if discord_sent else {}
     record["discord_sent"] = discord_sent
+    record["discord_message"] = discord_message
     _write_json_file(backup_path, record)
 
     return _public_triage_response(record)
@@ -1601,6 +1922,8 @@ def triage_pending() -> dict:
                 "approval_status": approval_status,
                 "draft_subject": response_draft.get("subject_line", ""),
                 "latest_feedback": record.get("latest_feedback", {}),
+                "gmail_draft": record.get("gmail_draft", {}),
+                "discord_message": record.get("discord_message", {}),
                 "backup_path": str(path),
             })
     return {"pending": pending}
@@ -1626,6 +1949,13 @@ def triage_feedback(message_id: str, feedback: dict = Body(default_factory=dict)
     _write_json_file(path, record)
 
     updated_backup = _apply_feedback_to_record(existing_record, validated_feedback, path, created_at)
+    gmail_draft = {}
+    if validated_feedback.decision == "approved":
+        gmail_draft = _create_gmail_draft_for_record(runtime, updated_backup)
+        updated_backup["gmail_draft"] = gmail_draft
+        updated_triage = updated_backup.get("triage", {}) if isinstance(updated_backup.get("triage"), dict) else {}
+        updated_triage["suggested_next_action"] = "PoC rezim vytvoril Gmail koncept misto odeslani odpovedi."
+        updated_backup["triage"] = updated_triage
     _write_json_file(backup_path, updated_backup)
 
     profile_path = Path(str(_automation_config(runtime).get("instruction_profile_path", "/workspace/mail-triage-docker/runtime/instructions/profile.md")))
@@ -1642,9 +1972,261 @@ def triage_feedback(message_id: str, feedback: dict = Body(default_factory=dict)
         "path": str(path),
         "instruction_profile_path": str(profile_path),
         "backup_path": str(backup_path),
+        "gmail_draft": gmail_draft or updated_backup.get("gmail_draft", {}),
         "approval_status": updated_triage.get("approval_status", {}),
         "response_draft": updated_triage.get("response_draft", {}),
     }
+
+
+@app.post("/triage/decision/{message_id}")
+def triage_decision(message_id: str, decision: DecisionPayload) -> dict:
+    bundle = _load_bundle_or_raise()
+    runtime = bundle["runtime"]
+    return _record_operator_decision(
+        runtime=runtime,
+        message_id=message_id,
+        decision=decision.decision,
+        reviewed_by=decision.reviewed_by,
+        operator_notes=decision.operator_notes,
+        draft_edits=decision.draft_edits.non_empty_values(),
+        create_gmail_draft=True,
+    )
+
+
+def _discord_extract_message_id_from_message(message: Any) -> str:
+    embeds = getattr(message, "embeds", []) or []
+    for embed in embeds:
+        footer = getattr(embed, "footer", None)
+        footer_text = str(getattr(footer, "text", "") or "")
+        match = re.search(r"mail_triage_message_id=([A-Za-z0-9_.-]+)", footer_text)
+        if match:
+            return match.group(1)
+
+        for field in getattr(embed, "fields", []) or []:
+            if str(getattr(field, "name", "")).strip().lower() == "message id":
+                value = str(getattr(field, "value", "")).strip()
+                if value:
+                    return value
+    return ""
+
+
+def _discord_load_record_for_message_id(message_id: str) -> dict:
+    bundle = load_runtime_bundle()
+    runtime = bundle["runtime"]
+    _, record = _find_latest_backup_record(runtime, message_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"No triage backup was found for message_id '{message_id}'.")
+    return _normalized_record_contract(record)
+
+
+def _discord_process_operator_decision(
+    message_id: str,
+    decision: Literal["approved", "rejected", "needs_data", "revise_draft"],
+    reviewed_by: str,
+    operator_notes: str,
+    draft_edits: dict[str, str] | None = None,
+) -> dict:
+    bundle = load_runtime_bundle()
+    runtime = bundle["runtime"]
+    return _record_operator_decision(
+        runtime=runtime,
+        message_id=message_id,
+        decision=decision,
+        reviewed_by=reviewed_by,
+        operator_notes=operator_notes,
+        draft_edits=draft_edits or {},
+        create_gmail_draft=True,
+    )
+
+
+def _start_discord_bot_if_configured() -> None:
+    global _discord_bot_started
+    with _discord_bot_lock:
+        if _discord_bot_started:
+            return
+
+        try:
+            bundle = load_runtime_bundle()
+        except Exception as exc:
+            print(f"discord approval bot not started: {exc}", flush=True)
+            return
+
+        discord_config = bundle["runtime"].get("integrations", {}).get("discord", {})
+        if not _discord_approvals_enabled(discord_config):
+            return
+
+        try:
+            import discord  # type: ignore[import-not-found]
+        except ImportError:
+            print("discord approval bot not started: discord.py is not installed.", flush=True)
+            return
+
+        bot_token = str(discord_config.get("bot_token", "")).strip()
+
+        class RevisionModal(discord.ui.Modal, title="Upravit odpoved"):
+            def __init__(self, message_id: str, draft: dict, source_message: Any):
+                super().__init__(timeout=600)
+                self.message_id = message_id
+                self.source_message = source_message
+                self.subject_line = discord.ui.TextInput(
+                    label="Predmet",
+                    custom_id="subject_line",
+                    default=str(draft.get("subject_line", ""))[:255],
+                    max_length=255,
+                    required=True,
+                )
+                self.body_plain = discord.ui.TextInput(
+                    label="Text odpovedi",
+                    custom_id="body_plain",
+                    default=str(draft.get("body_plain", ""))[:4000],
+                    style=discord.TextStyle.paragraph,
+                    max_length=4000,
+                    required=True,
+                )
+                self.tone = discord.ui.TextInput(
+                    label="Ton",
+                    custom_id="tone",
+                    default=str(draft.get("tone", "profesionalni"))[:120],
+                    max_length=120,
+                    required=False,
+                )
+                self.add_item(self.subject_line)
+                self.add_item(self.body_plain)
+                self.add_item(self.tone)
+
+            async def on_submit(self, interaction: Any) -> None:
+                reviewed_by = f"{interaction.user} ({interaction.user.id})"
+                draft_edits = {
+                    "subject_line": str(self.subject_line.value).strip(),
+                    "body_plain": str(self.body_plain.value).strip(),
+                    "tone": str(self.tone.value).strip(),
+                }
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                try:
+                    result = await asyncio.to_thread(
+                        _discord_process_operator_decision,
+                        self.message_id,
+                        "approved",
+                        reviewed_by,
+                        "Upraveno a schvaleno pres Discord modal. PoC vytvoril Gmail koncept.",
+                        draft_edits,
+                    )
+                except Exception as exc:
+                    await interaction.followup.send(f"Zpracovani selhalo: {exc}", ephemeral=True)
+                    return
+
+                try:
+                    await self.source_message.edit(
+                        content="Mail Triage Agent: upraveny koncept byl ulozen do Gmail drafts.",
+                        view=None,
+                    )
+                except Exception:
+                    pass
+                draft_id = (result.get("gmail_draft") or {}).get("draft_id", "")
+                suffix = f" Draft ID: {draft_id}" if draft_id else ""
+                await interaction.followup.send(f"Upraveno, schvaleno a ulozeno jako Gmail koncept.{suffix}", ephemeral=True)
+
+        class ApprovalView(discord.ui.View):
+            def __init__(self):
+                super().__init__(timeout=None)
+
+            @discord.ui.button(
+                label="Schvalit a vytvorit koncept",
+                style=discord.ButtonStyle.success,
+                custom_id="mail_triage:approve",
+            )
+            async def approve(self, interaction: Any, _button: Any) -> None:
+                message_id = _discord_extract_message_id_from_message(interaction.message)
+                if not message_id:
+                    await interaction.response.send_message("Nelze najit Mail Triage message_id.", ephemeral=True)
+                    return
+
+                reviewed_by = f"{interaction.user} ({interaction.user.id})"
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                try:
+                    result = await asyncio.to_thread(
+                        _discord_process_operator_decision,
+                        message_id,
+                        "approved",
+                        reviewed_by,
+                        "Schvaleno pres Discord. PoC vytvoril Gmail koncept.",
+                        {},
+                    )
+                except Exception as exc:
+                    await interaction.followup.send(f"Zpracovani selhalo: {exc}", ephemeral=True)
+                    return
+
+                try:
+                    await interaction.message.edit(
+                        content="Mail Triage Agent: schvaleno a ulozeno do Gmail drafts.",
+                        view=None,
+                    )
+                except Exception:
+                    pass
+                draft_id = (result.get("gmail_draft") or {}).get("draft_id", "")
+                suffix = f" Draft ID: {draft_id}" if draft_id else ""
+                await interaction.followup.send(f"Schvaleno a ulozeno jako Gmail koncept.{suffix}", ephemeral=True)
+
+            @discord.ui.button(label="Upravit", style=discord.ButtonStyle.primary, custom_id="mail_triage:revise")
+            async def revise(self, interaction: Any, _button: Any) -> None:
+                message_id = _discord_extract_message_id_from_message(interaction.message)
+                if not message_id:
+                    await interaction.response.send_message("Nelze najit Mail Triage message_id.", ephemeral=True)
+                    return
+
+                try:
+                    record = await asyncio.to_thread(_discord_load_record_for_message_id, message_id)
+                except Exception as exc:
+                    await interaction.response.send_message(f"Nelze nacist draft: {exc}", ephemeral=True)
+                    return
+
+                triage = record.get("triage", {}) if isinstance(record.get("triage"), dict) else {}
+                draft = triage.get("response_draft", {}) if isinstance(triage.get("response_draft"), dict) else {}
+                await interaction.response.send_modal(RevisionModal(message_id, draft, interaction.message))
+
+            @discord.ui.button(label="Zamitnout", style=discord.ButtonStyle.danger, custom_id="mail_triage:reject")
+            async def reject(self, interaction: Any, _button: Any) -> None:
+                message_id = _discord_extract_message_id_from_message(interaction.message)
+                if not message_id:
+                    await interaction.response.send_message("Nelze najit Mail Triage message_id.", ephemeral=True)
+                    return
+
+                reviewed_by = f"{interaction.user} ({interaction.user.id})"
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                try:
+                    await asyncio.to_thread(
+                        _discord_process_operator_decision,
+                        message_id,
+                        "rejected",
+                        reviewed_by,
+                        "Zamitnuto pres Discord.",
+                        {},
+                    )
+                except Exception as exc:
+                    await interaction.followup.send(f"Zpracovani selhalo: {exc}", ephemeral=True)
+                    return
+
+                try:
+                    await interaction.message.edit(content="Mail Triage Agent: zamitnuto.", view=None)
+                except Exception:
+                    pass
+                await interaction.followup.send("Zamitnuto. Gmail koncept nebyl vytvoren.", ephemeral=True)
+
+        class MailTriageDiscordClient(discord.Client):
+            async def setup_hook(self) -> None:
+                self.add_view(ApprovalView())
+
+        def run_bot() -> None:
+            intents = discord.Intents.default()
+            client = MailTriageDiscordClient(intents=intents)
+            try:
+                client.run(bot_token)
+            except Exception as exc:
+                print(f"discord approval bot stopped: {exc}", flush=True)
+
+        _discord_bot_started = True
+        thread = threading.Thread(target=run_bot, name="mail-triage-discord-approvals", daemon=True)
+        thread.start()
 
 
 def _automation_worker() -> None:
@@ -1669,6 +2251,7 @@ def _automation_worker() -> None:
 @app.on_event("startup")
 def start_automation_worker() -> None:
     global _worker_started
+    _start_discord_bot_if_configured()
     with _worker_lock:
         if _worker_started:
             return

@@ -84,6 +84,10 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
     )
     discord_enabled = bool(discord.get("enabled", False))
     discord_ready = discord_enabled and _has_value(discord.get("webhook_url"))
+    discord_approvals_enabled = discord_enabled and bool(discord.get("approvals_enabled", False))
+    discord_approvals_ready = discord_approvals_enabled and all(
+        _has_value(discord.get(key)) for key in ("bot_token", "channel_id")
+    )
     tasks_ready = all(_has_value(tasks.get(key)) for key in ("api_token", "project_id"))
 
     local_gemma = models.get("local_gemma", {})
@@ -112,6 +116,8 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
             "telegram_ready": telegram_ready,
             "discord_enabled": discord_enabled,
             "discord_ready": discord_ready,
+            "discord_approvals_enabled": discord_approvals_enabled,
+            "discord_approvals_ready": discord_approvals_ready,
             "tasks_ready": tasks_ready,
         },
         "routing": {

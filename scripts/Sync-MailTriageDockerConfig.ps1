@@ -271,6 +271,9 @@ integrations:
     enabled: $resolvedDiscordEnabled
     webhook_url: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_WEBHOOK_URL' -DotEnv $dotEnv))"
     username: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_USERNAME' -DotEnv $dotEnv -DefaultValue 'Mail Triage Agent'))"
+    approvals_enabled: $(ConvertTo-MailTriageBoolString -Value (ConvertTo-MailTriageBool -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_APPROVALS_ENABLED' -DotEnv $dotEnv -DefaultValue 'false')))
+    bot_token: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_BOT_TOKEN' -DotEnv $dotEnv))"
+    channel_id: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_DISCORD_CHANNEL_ID' -DotEnv $dotEnv))"
   tasks:
     provider: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_TASK_PROVIDER' -DotEnv $dotEnv -DefaultValue 'ticktick'))"
     api_base_url: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_TASK_API_BASE_URL' -DotEnv $dotEnv))"
