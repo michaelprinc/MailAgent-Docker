@@ -77,6 +77,11 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
             "log_spreadsheet_id",
         )
     )
+    sheets_instructions_enabled = bool(sheets.get("instruction_enabled", False))
+    sheets_instructions_ready = sheets_instructions_enabled and all(
+        _has_value(sheets.get(key))
+        for key in ("instruction_spreadsheet_id", "instruction_range")
+    )
     telegram_enabled = bool(telegram.get("enabled", False))
     telegram_ready = telegram_enabled and all(
         _has_value(telegram.get(key))
@@ -112,6 +117,8 @@ def build_summary(bundle: dict[str, Any]) -> dict[str, Any]:
         "integrations": {
             "gmail_ready": gmail_ready,
             "google_sheets_ready": sheets_ready,
+            "google_sheets_instructions_enabled": sheets_instructions_enabled,
+            "google_sheets_instructions_ready": sheets_instructions_ready,
             "telegram_enabled": telegram_enabled,
             "telegram_ready": telegram_ready,
             "discord_enabled": discord_enabled,

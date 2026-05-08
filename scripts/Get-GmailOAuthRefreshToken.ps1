@@ -161,7 +161,8 @@ try {
 
     $scope = @(
         'https://www.googleapis.com/auth/gmail.modify',
-        'https://www.googleapis.com/auth/gmail.compose'
+        'https://www.googleapis.com/auth/gmail.compose',
+        'https://www.googleapis.com/auth/spreadsheets.readonly'
     ) -join ' '
 
     $state = New-Base64UrlString -Bytes (New-RandomBytes -Length 24)

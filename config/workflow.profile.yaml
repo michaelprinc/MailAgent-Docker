@@ -1,42 +1,42 @@
 version: 1
 name: gmail-triage-agent
 description: >-
-  Workflow profil pro Gmail triage agenta. Definuje pipeline od prichoziho
-  emailu pres klasifikaci urgence az po pripravu schvalovaci akce a draftu
-  odpovedi pro human-in-the-loop workflow.
+  Workflow profil pro Gmail triage agenta. Definuje pipeline od příchozího
+  e-mailu přes klasifikaci urgence až po přípravu schvalovací akce a draftu
+  odpovědi pro human-in-the-loop workflow.
 
 workflow:
   input:
     steps:
       - id: gmail.new_email
-        title: Gmail Trigger (novy.email)
-        purpose: Sleduje prichozi emaily a spousti pipeline.
+        title: Gmail Trigger (nový e-mail)
+        purpose: Sleduje příchozí e-maily a spouští pipeline.
       - id: normalizuje.email
         title: Normalizace
-        purpose: Cisti text emailu a pripravuje ho pro AI zpracovani.
+        purpose: Čistí text e-mailu a připravuje ho pro AI zpracování.
       - id: nacte.urgence
         title: Kontext z tabulek
         purpose: Nacita urgentni pravidla z Google Sheets.
       - id: sjednoti.vystup.urge
-        title: Sjednoceni vystupu
-        purpose: Spojuje email a pravidla do jednoho datoveho balicku.
+        title: Sjednocení výstupu
+        purpose: Spojuje e-mail a pravidla do jednoho datového balíčku.
   classification:
     steps:
       - id: transformuje.urgence.na.prompt
         title: Transformace na prompt
-        purpose: Vlozi vstup do prompt sablony pro AI klasifikator.
+        purpose: Vloží vstup do prompt šablony pro AI klasifikátor.
       - id: vyhodnoti.urgence
-        title: Klasifikator urgence
-        purpose: Vyuziva Gemini a OpenAI s fallback logikou.
+        title: Klasifikátor urgence
+        purpose: Využívá Gemini a OpenAI s fallback logikou.
   routing:
     default_agent: other
     agents:
       - id: urgent
         title: agent.urgent
-        purpose: Kriticke emaily vyzadujici okamzitou akci.
+        purpose: Kritické e-maily vyžadující okamžitou akci.
       - id: semi-urgent
         title: agent.semi-urgent
-        purpose: Dulezite emaily se stredni prioritou.
+        purpose: Důležité e-maily se střední prioritou.
       - id: other
         title: agent.other
         purpose: Bezna agenda a pratele.
@@ -44,39 +44,40 @@ workflow:
     tools:
       - id: google_sheets.questions_answers
         title: Zdroje znalosti
-        purpose: Dotahuje FAQ a odpovedni sablony z Google Sheets.
+        purpose: Dotahuje FAQ a odpovědní šablony z Google Sheets.
       - id: draft.prepare_contract
-        title: Vytvoreni draft kontraktu
-        purpose: Pripravuje approval-ready draft odpovedi v JSON kontraktu.
+        title: Vytvoření draft kontraktu
+        purpose: Připravuje approval-ready draft odpovědi v JSON kontraktu.
       - id: discord.approval
         title: Discord approval GUI
-        purpose: Posila operatorovi zpravu s tlacitky Schvalit, Upravit a Zamitnout; uprava probiha pres Discord modal.
+        purpose: Posílá operátorovi zprávu s tlačítky Schválit, Upravit a Zamítnout; úprava probíhá přes Discord modal.
       - id: gmail.draft_poc
         title: Gmail PoC koncept
-        purpose: Po schvaleni nebo uprave ulozi odpoved jako Gmail draft misto odeslani emailu.
+        purpose: Po schválení nebo úpravě uloží odpověď jako Gmail draft místo odeslání e-mailu.
       - id: telegram.summary
         title: Telegram souhrn
-        purpose: Posila operatorovi souhrn nebo urgentni upozorneni.
+        purpose: Posílá operátorovi souhrn nebo urgentní upozornění.
       - id: task.create
-        title: Ulohovnik
-        purpose: Vytvari ulohu v TickTick nebo Todoist.
+        title: Úlohovník
+        purpose: Vytváří úlohu v TickTick nebo Todoist.
       - id: google_sheets.log_exchange
-        title: Logovani do tabulek
-        purpose: Uklada vstupy a vystupy pro dalsi ladeni systemu.
+        title: Logování do tabulek
+        purpose: Ukládá vstupy a výstupy pro další ladění systému.
   completion:
     steps:
       - id: review.close_case
-        title: Uzavreni review kroku
-        purpose: Uzavira review flow; v PoC rezimu je finalni akce ulozeni Gmail konceptu, ne odeslani emailu.
+        title: Uzavření review kroku
+        purpose: Uzavírá review flow; v PoC režimu je finální akce uložení Gmail konceptu, ne odeslání e-mailu.
 
 labels:
-  processed: Zpracovano AI
+  processed: Zpracováno AI
   action_required: Vyžaduje akci
-  urgent: Urgentni
+  urgent: Urgentní
 
 notes:
-  - Lokalni Gemma 4 ma fungovat pres OpenAI-compatible endpoint.
-  - Gmail, Sheets, Telegram a task provider zustavaji v MVP na urovni pripravene konfigurace.
-  - Discord approval bot je volitelny nad ramec webhook fallbacku a vyzaduje bot token plus channel ID.
-  - Triage kontrakt vraci sekce email_metadata, analysis, action, response_draft a approval_status.
-  - Pokud chybi externi data pro odpoved, approval_status.status ma byt needs_data.
+  - Lokální Gemma 4 má fungovat přes OpenAI-compatible endpoint.
+  - Google Sheets instrukce jsou editovatelný cloudový zdroj pro prompt; Sheets logování, Telegram a task provider zůstávají mimo MVP exekuci.
+  - Analýza pro operátora používá češtinu s diakritikou; návrh odpovědi v response_draft používá stejný jazyk jako doručený e-mail.
+  - Discord approval bot je volitelný nad rámec webhook fallbacku a vyžaduje bot token plus channel ID.
+  - Triage kontrakt vrací sekce email_metadata, analysis, action, response_draft a approval_status.
+  - Pokud chybí externí data pro odpověď, approval_status.status má být needs_data.

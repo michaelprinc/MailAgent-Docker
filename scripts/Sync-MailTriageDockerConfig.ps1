@@ -257,6 +257,10 @@ integrations:
       urgent: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GMAIL_LABEL_URGENT' -DotEnv $dotEnv -DefaultValue 'Urgentni'))"
   google_sheets:
     credentials_json: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GOOGLE_SHEETS_CREDENTIALS_JSON' -DotEnv $dotEnv))"
+    instruction_enabled: $(ConvertTo-MailTriageBoolString -Value (ConvertTo-MailTriageBool -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GOOGLE_SHEETS_INSTRUCTIONS_ENABLED' -DotEnv $dotEnv -DefaultValue 'false')))
+    instruction_spreadsheet_id: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GOOGLE_SHEETS_INSTRUCTIONS_SPREADSHEET_ID' -DotEnv $dotEnv))"
+    instruction_range: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GOOGLE_SHEETS_INSTRUCTIONS_RANGE' -DotEnv $dotEnv -DefaultValue 'Instructions!A:F'))"
+    instruction_cache_seconds: $(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GOOGLE_SHEETS_INSTRUCTIONS_CACHE_SECONDS' -DotEnv $dotEnv -DefaultValue '300'))
     rules_spreadsheet_id: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GOOGLE_SHEETS_RULES_SPREADSHEET_ID' -DotEnv $dotEnv))"
     rules_range: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GOOGLE_SHEETS_RULES_RANGE' -DotEnv $dotEnv -DefaultValue 'Urgence!A:F'))"
     qa_spreadsheet_id: "$(ConvertTo-MailTriageYamlString -Value (Resolve-MailTriageValue -EnvironmentName 'MAIL_TRIAGE_GOOGLE_SHEETS_QA_SPREADSHEET_ID' -DotEnv $dotEnv))"

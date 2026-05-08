@@ -25,6 +25,9 @@ param(
     [switch]$TestGmail,
 
     [Parameter(Mandatory = $false)]
+    [switch]$TestGoogleSheetsInstructions,
+
+    [Parameter(Mandatory = $false)]
     [switch]$TestEmailTriage,
 
     [Parameter(Mandatory = $false)]
@@ -193,6 +196,27 @@ try {
         $gmailTested = $true
     }
 
+    $googleSheetsInstructionsTested = $false
+    $googleSheetsInstructionCount = 0
+    if ($TestGoogleSheetsInstructions) {
+        $sheetsResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/integrations/google-sheets/instructions/test" -TimeoutSec 60 -UseBasicParsing
+        if ($sheetsResponse.StatusCode -ne 200) {
+            throw "Google Sheets instructions test endpoint returned status code $($sheetsResponse.StatusCode)."
+        }
+
+        $sheetsPayload = $sheetsResponse.Content | ConvertFrom-Json
+        if (-not (@('loaded', 'cached') -contains [string]$sheetsPayload.status)) {
+            throw "Google Sheets instructions test returned status '$($sheetsPayload.status)'."
+        }
+
+        if ([int]$sheetsPayload.instruction_count -lt 1) {
+            throw 'Google Sheets instructions test did not load any active instructions.'
+        }
+
+        $googleSheetsInstructionsTested = $true
+        $googleSheetsInstructionCount = [int]$sheetsPayload.instruction_count
+    }
+
     $emailTriageTested = $false
     $emailTriageDiscordSent = $false
     $emailTriageStatus = ''
@@ -262,6 +286,10 @@ try {
                 throw 'Email triage returned the generic invalid-JSON fallback summary.'
             }
 
+            if ([string]$triagePayload.analysis.summary_cz -notmatch '[áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]') {
+                throw 'Email triage analysis.summary_cz must use Czech diacritics.'
+            }
+
             $allowedRoutes = @('urgent_agent', 'semi_urgent_agent', 'other_agent')
             if (-not ($allowedRoutes -contains [string]$triagePayload.action.route_to)) {
                 throw "Email triage returned unsupported route_to '$($triagePayload.action.route_to)'."
@@ -269,6 +297,14 @@ try {
 
             if ([string]::IsNullOrWhiteSpace([string]$triagePayload.response_draft.body_plain)) {
                 throw 'Email triage payload does not expose a usable response_draft.body_plain.'
+            }
+
+            if (([string]$triagePayload.language -eq 'cs') -and ([string]$triagePayload.response_draft.body_plain -notmatch '[áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]')) {
+                throw 'Czech response_draft.body_plain must use Czech diacritics.'
+            }
+
+            if (([string]$triagePayload.language -eq 'cs') -and ([string]$triagePayload.response_draft.body_plain -match '\b(Dobry den|dekuji|odpoved|odpovedi|navrh|schvaleni)\b')) {
+                throw 'Czech response_draft.body_plain contains ASCII-only Czech wording.'
             }
 
             $pendingResponse = Invoke-WebRequest -Uri "http://127.0.0.1:$port/triage/pending" -TimeoutSec 30 -UseBasicParsing
@@ -334,8 +370,8 @@ try {
                     reviewed_by = 'smoke-test'
                     draft_edits = @{
                         subject_line = 'Re: Mail triage test - smoke update'
-                        body_plain = "Dobry den,`n`nprosim doplnte konkretni dalsi krok a termin.`n`nS pozdravem,`nAsistent"
-                        tone = 'profesionalni'
+                        body_plain = "Dobrý den,`n`nprosím doplňte konkrétní další krok a termín.`n`nS pozdravem,`nAsistent"
+                        tone = 'profesionální'
                     }
                 } | ConvertTo-Json -Depth 6
 
@@ -406,6 +442,8 @@ try {
         DiscordTestSent = $discordTestSent
         LocalModelTested = $localModelTested
         GmailTested = $gmailTested
+        GoogleSheetsInstructionsTested = $googleSheetsInstructionsTested
+        GoogleSheetsInstructionCount = $googleSheetsInstructionCount
         EmailTriageTested = $emailTriageTested
         EmailTriageDiscordSent = $emailTriageDiscordSent
         EmailTriageStatus = $emailTriageStatus
@@ -421,6 +459,8 @@ try {
         DiscordTestSent = $discordTestSent
         LocalModelTested = $localModelTested
         GmailTested = $gmailTested
+        GoogleSheetsInstructionsTested = $googleSheetsInstructionsTested
+        GoogleSheetsInstructionCount = $googleSheetsInstructionCount
         EmailTriageTested = $emailTriageTested
         EmailTriageDiscordSent = $emailTriageDiscordSent
         EmailTriageStatus = $emailTriageStatus

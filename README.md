@@ -1,28 +1,29 @@
 # Mail Triage Docker Runtime
 
-Tento modul pripravuje samostatny Docker runtime pro AI agenta, ktery tridi prichozi Gmail zpravy, vyhodnocuje jejich prioritu, routuje je na specializovane agenty a pripravuje akce jako koncept odpovedi, Discord/Telegram souhrn, task nebo zalogovani do Google Sheets.
+Tento modul připravuje samostatný Docker runtime pro AI agenta, který třídí příchozí Gmail zprávy, vyhodnocuje jejich prioritu, routuje je na specializované agenty a připravuje akce jako koncept odpovědi, Discord/Telegram souhrn, task nebo zalogování do Google Sheets.
 
-MVP v tomto repozitari zamerne resi pripraveny runtime scaffold:
+MVP v tomto repozitáři záměrně řeší připravený runtime scaffold:
 
-- self-contained adresar `mail-triage-docker/`
+- self-contained adresář `mail-triage-docker/`
 - operator flow `Sync -> Start -> Test`
-- oddeleni non-secret workflow profilu od secret/token konfigurace
-- pripravu pro lokalni Gemma 4 endpoint pres OpenAI-compatible API
-- health endpoint a konfigurační skeleton pro dalsi implementaci integraci
-- automaticky Gmail polling v bezpecnem approval-first rezimu
-- lokalni zalohy emailu, triage vysledku a navrhu odpovedi
-- volitelne Discord GUI schvalovani pres bot tlacitka a modal pro upravu draftu
-- PoC finalizace schvalene odpovedi ulozenim do Gmail drafts misto odeslani
-- MemPalace ingest vystup pro analyzu pracovnich nabidek
+- oddělení non-secret workflow profilu od secret/token konfigurace
+- přípravu pro lokální Gemma 4 endpoint přes OpenAI-compatible API
+- health endpoint a konfigurační skeleton pro další implementaci integrací
+- automatický Gmail polling v bezpečném approval-first režimu
+- lokální zálohy e-mailů, triage výsledků a návrhů odpovědí
+- editovatelné operátor instrukce načítané z Google Sheets do promptu
+- volitelné Discord GUI schvalování přes bot tlačítka a modal pro úpravu draftu
+- PoC finalizace schválené odpovědi uložením do Gmail drafts místo odeslání
+- MemPalace ingest výstup pro analýzu pracovních nabídek
 
 ## Struktura modulu
 
 - `docker-compose.yml`: definice runtime sluzby
-- `.env.example`: vychozi konfigurace, tokeny a integrovane parametry
-- `config/workflow.profile.yaml`: ne-secret workflow profil podle navrhu procesu
-- `scripts/*.ps1`: auditovane wrappery `Sync -> Start -> Test`
-- `runtime/`: generovane runtime artefakty, zamerne mimo git
-- `app/`: jednoducha FastAPI sluzba pro health/config summary
+- `.env.example`: výchozí konfigurace, tokeny a integrované parametry
+- `config/workflow.profile.yaml`: ne-secret workflow profil podle návrhu procesu
+- `scripts/*.ps1`: auditované wrappery `Sync -> Start -> Test`
+- `runtime/`: generované runtime artefakty, záměrně mimo git
+- `app/`: jednoduchá FastAPI služba pro health/config summary
 
 ## Automaticky rezim
 
@@ -82,8 +83,8 @@ Priklad payloadu:
    "analysis": {
       "priority": "high",
       "category": "relevant_other",
-      "sentiment": "neutralni",
-      "summary_cz": "Odesilatel testuje workflow a chce pripraveny navrh odpovedi.",
+      "sentiment": "neutrální",
+      "summary_cz": "Odesílatel testuje workflow a chce připravený návrh odpovědi.",
       "urgency_score": 0.9
    },
    "action": {
@@ -96,7 +97,7 @@ Priklad payloadu:
       "subject_line": "Re: Mail triage test",
       "body_html": "<p>Dobrý den...</p>",
       "body_plain": "Dobrý den...",
-      "tone": "pratelsky/profesionalni"
+      "tone": "přátelský/profesionální"
    },
    "approval_status": {
       "status": "pending",
@@ -126,8 +127,8 @@ stabilni feedback kontrakt:
    "reviewed_by": "operator",
    "draft_edits": {
       "subject_line": "Re: Mail triage test - upraveno",
-      "body_plain": "Dobry den...",
-      "tone": "profesionalni"
+      "body_plain": "Dobrý den...",
+      "tone": "profesionální"
    }
 }
 ```
@@ -157,6 +158,33 @@ zapnuty Discord bot approval rezim, zprava v kanalu obsahuje tlacitka:
 Webhook-only Discord konfigurace zustava jako textovy fallback, ale neumoznuje
 skutecne Discord GUI interakce.
 
+## Google Sheets instrukce
+
+Prompt pro analýzu e-mailu může před každým triage načíst editovatelné instrukce
+z Google Sheets. Runtime čte list `Instructions` s hlavičkami:
+
+```text
+enabled | scope | priority | instruction | notes | updated_at
+```
+
+Aktivní jsou řádky, kde `enabled` není `false/0/no/off`. Instrukce se řadí
+podle `priority` sestupně a vkládají se do promptu před obsah e-mailu. Pokud
+Google Sheets není nakonfigurovaný nebo dojde k chybě, triage pokračuje bez
+externích instrukcí a status se uloží do backupu.
+
+Jazykové guardraily jsou součástí runtime promptu i výchozího Google Sheetu:
+
+- české části analýzy a interních doporučení používají plnou diakritiku,
+- `response_draft` se píše ve stejném jazyce jako doručený e-mail,
+- pokud jazyk e-mailu nejde spolehlivě určit, návrh odpovědi se připraví česky,
+- odpověď se stále pouze připraví ke schválení; runtime ji bez operátora neodesílá.
+
+Výchozí cloudový soubor pro tento runtime:
+
+```text
+https://docs.google.com/spreadsheets/d/1fly1FVgq7qt-zskOkzOz1ZNhC0qAjs0iH8C6cJ7FJK4/edit
+```
+
 ## Invalid JSON recovery
 
 Lokalni model muze vratit orezany nebo jinak nevalidni JSON. Runtime proto
@@ -174,7 +202,7 @@ tento genericky fallback povazuje za chybu.
 1. Zkopirujte `mail-triage-docker/.env.example` na `mail-triage-docker/.env`.
 2. Doplňte nebo upravte:
    - Gmail OAuth hodnoty: `MAIL_TRIAGE_GMAIL_CLIENT_ID`, `MAIL_TRIAGE_GMAIL_CLIENT_SECRET`, `MAIL_TRIAGE_GMAIL_REFRESH_TOKEN`
-   - Google Sheets: `MAIL_TRIAGE_GOOGLE_SHEETS_*`
+   - Google Sheets instrukce: `MAIL_TRIAGE_GOOGLE_SHEETS_INSTRUCTIONS_ENABLED=true`, `MAIL_TRIAGE_GOOGLE_SHEETS_INSTRUCTIONS_SPREADSHEET_ID`, `MAIL_TRIAGE_GOOGLE_SHEETS_INSTRUCTIONS_RANGE`
    - OpenAI a Gemini: `MAIL_TRIAGE_OPENAI_API_KEY`, `MAIL_TRIAGE_GEMINI_API_KEY`
    - Discord webhook fallback: `MAIL_TRIAGE_DISCORD_ENABLED`, `MAIL_TRIAGE_DISCORD_WEBHOOK_URL`, `MAIL_TRIAGE_DISCORD_USERNAME`
    - Discord approval GUI: `MAIL_TRIAGE_DISCORD_APPROVALS_ENABLED=true`, `MAIL_TRIAGE_DISCORD_BOT_TOKEN`, `MAIL_TRIAGE_DISCORD_CHANNEL_ID`
@@ -232,6 +260,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts
 powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestGmail -Verbose
 ```
 
+   Volitelne otestujte nacteni editovatelnych instrukci z Google Sheets:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Test-MailTriageDockerGateway.ps1 -TestGoogleSheetsInstructions -Verbose
+```
+
    Volitelne otestujte omezeny Gmail triage smoke nad `MAIL_TRIAGE_GMAIL_TEST_QUERY`:
 
 ```powershell
@@ -252,11 +286,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts
 Invoke-RestMethod -Uri http://localhost:8742/triage/gmail/process-once -Method Post
 ```
 
-   Pro ziskani Gmail refresh tokenu z lokalniho OAuth flow:
+Pro ziskani Gmail refresh tokenu z lokalniho OAuth flow:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\mail-triage-docker\scripts\Get-GmailOAuthRefreshToken.ps1 -UpdateEnv -Verbose
 ```
+
+Tento OAuth helper zada i scope `https://www.googleapis.com/auth/spreadsheets.readonly`.
+Pokud `.env` obsahuje starsi refresh token bez tohoto scope, znovu spustte
+OAuth flow pred testem Google Sheets instrukci.
 
    Pokud chcete vynutit PowerShell 7, pouzijte `pwsh` misto Windows PowerShellu:
 
@@ -272,6 +310,7 @@ http://localhost:8742/config-summary
 http://localhost:8742/workflow
 http://localhost:8742/models/local/test
 http://localhost:8742/integrations/gmail/test
+http://localhost:8742/integrations/google-sheets/instructions/test
 http://localhost:8742/triage/gmail/test-email
 http://localhost:8742/triage/gmail/process-once
 http://localhost:8742/triage/status
@@ -296,4 +335,4 @@ http://localhost:8742/triage/decision/{message_id}
 
 ## Poznamka k MVP
 
-Aktualni runtime neodesila emaily. V PoC rezimu po schvaleni uklada odpoved do Gmail drafts a stale ponechava Google Sheets, Telegram a task provider jako konfigurovany skeleton pro dalsi iterace.
+Aktualni runtime neodesila emaily. V PoC rezimu po schvaleni uklada odpoved do Gmail drafts. Google Sheets uz slouzi jako editovatelny zdroj instrukci pro prompt; Sheets logovani, Telegram a task provider zustavaji jako konfigurovany skeleton pro dalsi iterace.

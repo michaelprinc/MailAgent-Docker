@@ -31,6 +31,12 @@ app = FastAPI(
 _worker_started = False
 _worker_lock = threading.Lock()
 _processed_state_lock = threading.Lock()
+_instruction_cache_lock = threading.Lock()
+_instruction_cache: dict[str, Any] = {
+    "expires_at": 0.0,
+    "source": {},
+    "instructions": [],
+}
 _discord_bot_started = False
 _discord_bot_lock = threading.Lock()
 
@@ -330,7 +336,7 @@ def _send_discord_approval_message(discord: dict, record: dict) -> tuple[bool, d
         "timestamp": record.get("processed_at") or _utc_now(),
     }
     payload = {
-        "content": "Mail Triage Agent ceka na rozhodnuti operatora.",
+        "content": "Mail Triage Agent čeká na rozhodnutí operátora.",
         "embeds": [embed],
         "components": _discord_button_components(),
     }
@@ -381,6 +387,20 @@ def _append_jsonl(path: Path, value: dict) -> None:
 
 def _automation_config(runtime: dict) -> dict:
     return runtime.get("automation", {})
+
+
+def _google_sheets_config(runtime: dict) -> dict:
+    return runtime.get("integrations", {}).get("google_sheets", {})
+
+
+def _google_sheets_instructions_config(runtime: dict) -> dict:
+    sheets = _google_sheets_config(runtime)
+    return {
+        "enabled": _coerce_bool(sheets.get("instruction_enabled"), False),
+        "spreadsheet_id": str(sheets.get("instruction_spreadsheet_id", "")).strip(),
+        "range": str(sheets.get("instruction_range", "Instructions!A:F")).strip() or "Instructions!A:F",
+        "cache_seconds": int(sheets.get("instruction_cache_seconds", 300) or 300),
+    }
 
 
 def _processed_state(runtime: dict) -> dict:
@@ -595,9 +615,9 @@ def _recover_partial_model_json(text: str) -> dict | None:
     if "priority" not in recovered and analysis.get("priority"):
         recovered["priority"] = analysis.get("priority")
     if "suggested_next_action" not in recovered:
-        recovered["suggested_next_action"] = "Zkontrolovat obnovene casti modelove odpovedi a rozhodnout schvalit, upravit nebo zamitnout."
+        recovered["suggested_next_action"] = "Zkontrolovat obnovené části modelové odpovědi a rozhodnout: schválit, upravit, nebo zamítnout."
     if "requested_task" not in recovered:
-        recovered["requested_task"] = str(analysis.get("summary_cz", "")).strip() or "Model vratil castecny JSON; byly obnoveny pouzitelne sekce."
+        recovered["requested_task"] = str(analysis.get("summary_cz", "")).strip() or "Model vrátil částečný JSON; byly obnoveny použitelné sekce."
     if "approval_status" not in recovered:
         recovered["approval_status"] = {
             "status": "needs_data" if str(action.get("type", "")).strip().lower() == "needs_data" else "pending",
@@ -620,11 +640,67 @@ def _contains_any(value: str, needles: set[str]) -> bool:
     return any(needle in normalized for needle in needles)
 
 
+def _infer_email_language(subject: str, text: str) -> str:
+    sample = f"{subject}\n{text}".lower()
+    if not sample.strip():
+        return "unknown"
+
+    czech_score = 0
+    english_score = 0
+
+    if re.search(r"[áčďéěíňóřšťúůýž]", sample):
+        czech_score += 3
+
+    czech_markers = {
+        "dobrý",
+        "dobry",
+        "den",
+        "prosím",
+        "prosim",
+        "děkuji",
+        "dekuji",
+        "zpráva",
+        "zprava",
+        "pracovní",
+        "pracovni",
+        "nabídka",
+        "nabidka",
+        "odpověď",
+        "odpoved",
+    }
+    english_markers = {
+        "hello",
+        "hi",
+        "dear",
+        "please",
+        "thanks",
+        "thank",
+        "regards",
+        "reply",
+        "message",
+        "job",
+        "role",
+        "contract",
+        "opportunity",
+    }
+
+    czech_score += sum(1 for marker in czech_markers if marker in sample)
+    english_score += sum(1 for marker in english_markers if marker in sample)
+
+    if english_score > czech_score:
+        return "en"
+    if czech_score > 0:
+        return "cs"
+    return "unknown"
+
+
 def _fallback_triage_result(subject: str, sender: str, text: str, reason: str, raw_model_text: str = "") -> dict:
     subject_text = str(subject).strip()
     body_text = str(text).strip()
     haystack = f"{subject_text}\n{body_text}".lower()
     masked_sender = _mask_email(sender)
+    detected_language = _infer_email_language(subject_text, body_text)
+    draft_language = "en" if detected_language == "en" else "cs"
 
     category = "relevant_other"
     priority = "normal"
@@ -636,54 +712,77 @@ def _fallback_triage_result(subject: str, sender: str, text: str, reason: str, r
         category = "job_offer"
         priority = "high"
         route_agent = "semi-urgent"
-        summary_detail = "Email pravdepodobne souvisi s pracovni nebo projektovou nabidkou."
-        draft_body = (
-            "Dobry den,\n\n"
-            "dekuji za zpravu a za nabidku. Pro dalsi posouzeni prosim doplnte roli, typ spoluprace, "
-            "rozsah uvazku, remote/on-site rezim, termin nastupu a planovany rozpocet nebo denni sazbu. "
-            "Orientacni minimalni sazbu drzim na urovni uvedene v triage pravidlech.\n\n"
-            "S pozdravem,\nMichael"
-        )
+        summary_detail = "E-mail pravděpodobně souvisí s pracovní nebo projektovou nabídkou."
+        if draft_language == "en":
+            draft_body = (
+                "Hello,\n\n"
+                "thank you for your message and for the opportunity. To assess it properly, could you please share the role, "
+                "contract type, workload, remote/on-site setup, start date, and planned budget or day rate? "
+                "My indicative minimum day rate follows the triage rules.\n\n"
+                "Best regards,\nMichael"
+            )
+        else:
+            draft_body = (
+                "Dobrý den,\n\n"
+                "děkuji za zprávu a za nabídku. Pro další posouzení prosím doplňte roli, typ spolupráce, "
+                "rozsah úvazku, remote/on-site režim, termín nástupu a plánovaný rozpočet nebo denní sazbu. "
+                "Orientační minimální sazbu držím na úrovni uvedené v triage pravidlech.\n\n"
+                "S pozdravem,\nMichael"
+            )
     elif _contains_any(haystack, {"unsubscribe", "newsletter", "sleva", "akce", "promo", "marketing"}):
         category = "commercial"
         priority = "low"
         action_type = "review"
         should_process = False
-        summary_detail = "Email vypada jako obchodni nebo marketingove sdeleni."
+        summary_detail = "E-mail vypadá jako obchodní nebo marketingové sdělení."
         draft_body = (
-            "Bez automaticke odpovedi. Zprava vypada jako obchodni nebo marketingove sdeleni a ceka pouze na kontrolu operatora."
+            "Bez automatické odpovědi. Zpráva vypadá jako obchodní nebo marketingové sdělení a čeká pouze na kontrolu operátora."
         )
     elif _contains_any(haystack, {"notification", "update", "status", "potvrzeni", "receipt"}):
         category = "update"
         priority = "low"
         action_type = "review"
         should_process = False
-        summary_detail = "Email vypada jako informacni update nebo systemove potvrzeni."
-        draft_body = "Bez automaticke odpovedi. Zprava vypada jako informacni update a ceka pouze na kontrolu operatora."
+        summary_detail = "E-mail vypadá jako informační update nebo systémové potvrzení."
+        draft_body = "Bez automatické odpovědi. Zpráva vypadá jako informační update a čeká pouze na kontrolu operátora."
     elif _contains_any(haystack, {"test", "testovaci", "testovací"}):
-        summary_detail = "Jde o testovaci email pro overeni Mail Triage workflow."
-        draft_body = (
-            "Dobry den,\n\n"
-            "potvrzuji prijeti testovaciho emailu. Mail Triage workflow zpravu zpracoval a pripravil tento navrh odpovedi ke kontrole.\n\n"
-            "S pozdravem,\nMichael"
-        )
+        summary_detail = "Jde o testovací e-mail pro ověření Mail Triage workflow."
+        if draft_language == "en":
+            draft_body = (
+                "Hello,\n\n"
+                "thank you for the test email. The Mail Triage workflow has processed the message and prepared this reply draft for review.\n\n"
+                "Best regards,\nMichael"
+            )
+        else:
+            draft_body = (
+                "Dobrý den,\n\n"
+                "potvrzuji přijetí testovacího e-mailu. Mail Triage workflow zprávu zpracoval a připravil tento návrh odpovědi ke kontrole.\n\n"
+                "S pozdravem,\nMichael"
+            )
     else:
-        summary_detail = "Email vyzaduje beznou lidskou kontrolu a pripadne kratkou odpoved."
-        draft_body = (
-            "Dobry den,\n\n"
-            "dekuji za zpravu. Prosim o chvili strpeni, zpravu jsem prijal a vratim se k ni s dalsim postupem.\n\n"
-            "S pozdravem,\nMichael"
-        )
+        summary_detail = "E-mail vyžaduje běžnou lidskou kontrolu a případně krátkou odpověď."
+        if draft_language == "en":
+            draft_body = (
+                "Hello,\n\n"
+                "thank you for your message. Please allow me a moment to review it, and I will get back to you with the next step.\n\n"
+                "Best regards,\nMichael"
+            )
+        else:
+            draft_body = (
+                "Dobrý den,\n\n"
+                "děkuji za zprávu. Prosím o chvíli strpení, zprávu jsem přijal a vrátím se k ní s dalším postupem.\n\n"
+                "S pozdravem,\nMichael"
+            )
 
-    summary_cz = f"{summary_detail} Triage pouzila zalozni pravidla, protoze {reason}"
-    suggested_next_action = "Zkontrolovat fallback draft a rozhodnout schvalit, upravit nebo zamitnout."
-    subject_line = f"Re: {subject_text}" if subject_text else "Re: zprava"
+    summary_cz = f"{summary_detail} Triage použila záložní pravidla, protože {reason}"
+    suggested_next_action = "Zkontrolovat fallback draft a rozhodnout: schválit, upravit, nebo zamítnout."
+    subject_line = f"Re: {subject_text}" if subject_text else "Re: zpráva"
 
     return {
         "processing_status": "processed",
         "category": category,
         "should_process": should_process,
-        "language": "cs",
+        "language": detected_language if detected_language != "unknown" else "cs",
         "priority": priority,
         "route_agent": route_agent,
         "requested_task": summary_cz,
@@ -691,7 +790,7 @@ def _fallback_triage_result(subject: str, sender: str, text: str, reason: str, r
         "analysis": {
             "priority": priority,
             "category": category,
-            "sentiment": "neutralni",
+            "sentiment": "neutrální",
             "summary_cz": summary_cz,
             "urgency_score": 0.65 if priority == "high" else 0.35 if priority == "low" else 0.5,
         },
@@ -705,7 +804,7 @@ def _fallback_triage_result(subject: str, sender: str, text: str, reason: str, r
             "subject_line": subject_line,
             "body_html": _plain_to_html(draft_body),
             "body_plain": draft_body,
-            "tone": "profesionalni",
+            "tone": "profesionální",
         },
         "reply_draft": {
             "subject": subject_line,
@@ -830,7 +929,7 @@ def _normalize_response_draft(result: dict, subject: str, sender: str) -> dict:
         or reply_draft.get("subject", "")
     ).strip() or f"Re: {subject}"
     recipient = str(response_draft.get("recipient", "")).strip() or _mask_email(sender)
-    tone = str(response_draft.get("tone", "")).strip() or "pratelsky/profesionalni"
+    tone = str(response_draft.get("tone", "")).strip() or "přátelský/profesionální"
 
     return {
         "recipient": recipient,
@@ -847,18 +946,18 @@ def _build_summary_cz(subject: str, requested_task: str, suggested_next_action: 
         return summary[:400]
     trimmed_subject = str(subject).strip()
     if trimmed_subject:
-        return f"Email s predmetem '{trimmed_subject[:160]}' ceka na zpracovani."
-    return "Email ceka na zpracovani."
+        return f"E-mail s předmětem '{trimmed_subject[:160]}' čeká na zpracování."
+    return "E-mail čeká na zpracování."
 
 
 def _build_approval_request(summary_cz: str, suggested_next_action: str, approval_status: str) -> str:
     prefix = {
-        "pending": "Ke schvaleni",
-        "needs_data": "Je potreba doplnit data",
-        "approved": "Schvaleno",
-        "rejected": "Zamitnuto",
-        "failed": "Zpracovani selhalo",
-    }.get(approval_status, "Ke schvaleni")
+        "pending": "Ke schválení",
+        "needs_data": "Je potřeba doplnit data",
+        "approved": "Schváleno",
+        "rejected": "Zamítnuto",
+        "failed": "Zpracování selhalo",
+    }.get(approval_status, "Ke schválení")
     detail = str(suggested_next_action).strip() or str(summary_cz).strip()
     if not detail:
         return prefix
@@ -914,11 +1013,11 @@ def _normalize_triage_result(result: dict, subject: str, sender: str, message_id
     suggested_next_action = str(result.get("suggested_next_action", "")).strip()
     if not suggested_next_action:
         if processing_status == "needs_data":
-            suggested_next_action = "Doplnit chybejici podklady a znovu vygenerovat navrh odpovedi."
+            suggested_next_action = "Doplnit chybějící podklady a znovu vygenerovat návrh odpovědi."
         elif processing_status == "failed":
-            suggested_next_action = "Zkontrolovat zalohu a zopakovat triage se zpresnenymi instrukcemi."
+            suggested_next_action = "Zkontrolovat zálohu a zopakovat triage se zpřesněnými instrukcemi."
         else:
-            suggested_next_action = "Zkontrolovat navrh odpovedi a rozhodnout schvalit, upravit nebo zamitnout."
+            suggested_next_action = "Zkontrolovat návrh odpovědi a rozhodnout: schválit, upravit, nebo zamítnout."
 
     requested_task = str(result.get("requested_task", "")).strip() or summary_cz
     reviewed_by = approval.get("reviewed_by")
@@ -938,7 +1037,7 @@ def _normalize_triage_result(result: dict, subject: str, sender: str, message_id
         "analysis": {
             "priority": priority,
             "category": category,
-            "sentiment": str(analysis.get("sentiment", "")).strip() or "neutralni",
+            "sentiment": str(analysis.get("sentiment", "")).strip() or "neutrální",
             "summary_cz": summary_cz,
             "urgency_score": _normalize_urgency_score(analysis.get("urgency_score"), priority, route_agent),
         },
@@ -993,6 +1092,9 @@ def _public_triage_response(record: dict) -> dict:
         "discord_sent": bool(record.get("discord_sent", False)),
         "discord_message": record.get("discord_message", {}),
         "gmail_draft": record.get("gmail_draft", {}),
+        "instruction_source": record.get("instruction_source", {}),
+        "instruction_status": record.get("instruction_status", ""),
+        "instruction_count": record.get("instruction_count", 0),
         "draft_preview": str(response_draft.get("body_plain", ""))[:500],
         "summary_cz": analysis.get("summary_cz", ""),
     }
@@ -1011,26 +1113,33 @@ def _normalized_record_contract(record: dict) -> dict:
     return normalized
 
 
-def _build_triage_prompt(subject: str, sender: str, text: str, min_day_rate_czk: int) -> str:
+def _build_triage_prompt(subject: str, sender: str, text: str, min_day_rate_czk: int, instruction_block: str = "") -> str:
+    if not instruction_block.strip():
+        instruction_block = "Editable Google Sheets instructions status: not_loaded."
+
     return (
         "You are Mail Triage Agent. Return ONLY valid JSON, no markdown.\n"
         "Return one compact JSON object. Do not add comments, trailing commas, explanations, or text outside JSON.\n"
         "Allowed category values: job_offer, relevant_other, commercial, update, unknown.\n"
         "Set commercial/update should_process=false. If the email needs external data before a reliable reply can be written, set approval_status.status to needs_data and action.type to needs_data.\n"
-        "For job_offer write a Czech reply draft. Ask about role, contract, remote/on-site, workload, budget/rate. If rate is discussed, state minimum requested rate "
+        "Detect the language of the received email and set the top-level language field to an ISO-style language code such as cs, en, de, sk, or unknown.\n"
+        "Write response_draft in the same language as the received email. If the language cannot be determined reliably, write the draft in Czech.\n"
+        "Use full Czech diacritics in every Czech analysis, internal recommendation, and Czech draft. Do not use ASCII-only Czech transliteration such as Dobry den, dekuji, odpoved, navrh, or schvaleni.\n"
+        "For job_offer ask about role, contract, remote/on-site, workload, budget/rate, and keep the draft in the email's language. If rate is discussed, state minimum requested rate "
         f"{min_day_rate_czk} CZK per man day.\n"
-        "Respond in Czech for summary and draft.\n"
+        "Keep analysis.summary_cz, requested_task, suggested_next_action, and approval_request_cz in Czech with diacritics for operator review.\n"
         "JSON keys: analysis, action, response_draft, approval_status, category, should_process, language, priority, route_agent, requested_task, suggested_next_action, job_market_record.\n"
         "analysis must contain priority, category, sentiment, summary_cz, urgency_score.\n"
         "action must contain type, route_to, required_approval. Use route_to values urgent_agent, semi_urgent_agent, other_agent.\n"
         "response_draft must contain recipient, subject_line, body_html, body_plain, tone.\n"
         "approval_status must contain status, reviewed_by, last_updated. status must be one of pending, needs_data, approved, rejected, failed.\n\n"
-        "Shape: {\"analysis\":{\"priority\":\"normal\",\"category\":\"relevant_other\",\"sentiment\":\"neutralni\",\"summary_cz\":\"...\",\"urgency_score\":0.5},"
+        "Shape: {\"analysis\":{\"priority\":\"normal\",\"category\":\"relevant_other\",\"sentiment\":\"neutrální\",\"summary_cz\":\"...\",\"urgency_score\":0.5},"
         "\"action\":{\"type\":\"reply\",\"route_to\":\"other_agent\",\"required_approval\":true},"
-        "\"response_draft\":{\"recipient\":\"...\",\"subject_line\":\"Re: ...\",\"body_html\":\"<p>...</p>\",\"body_plain\":\"...\",\"tone\":\"profesionalni\"},"
+        "\"response_draft\":{\"recipient\":\"...\",\"subject_line\":\"Re: ...\",\"body_html\":\"<p>...</p>\",\"body_plain\":\"...\",\"tone\":\"profesionální\"},"
         "\"approval_status\":{\"status\":\"pending\",\"reviewed_by\":null,\"last_updated\":null},"
         "\"category\":\"relevant_other\",\"should_process\":true,\"language\":\"cs\",\"priority\":\"normal\",\"route_agent\":\"other\","
         "\"requested_task\":\"...\",\"suggested_next_action\":\"...\",\"job_market_record\":{}}\n\n"
+        f"{instruction_block}\n\n"
         f"Subject: {subject}\n"
         f"From: {_mask_email(sender)}\n"
         f"Body:\n{text[:2500]}\n"
@@ -1198,6 +1307,149 @@ def _exchange_gmail_refresh_token(gmail: dict) -> str:
         raise HTTPException(status_code=502, detail="Google OAuth token endpoint did not return access_token.")
 
     return access_token
+
+
+def _google_sheets_values_get(access_token: str, spreadsheet_id: str, range_name: str) -> list[list[Any]]:
+    request = Request(
+        "https://sheets.googleapis.com/v4/spreadsheets/"
+        f"{quote(spreadsheet_id, safe='')}/values/{quote(range_name, safe='')}"
+        "?valueRenderOption=FORMATTED_VALUE",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "User-Agent": "WireGuard-Mail-Triage-Agent/0.1",
+        },
+        method="GET",
+    )
+
+    try:
+        with urlopen(request, timeout=30) as response:
+            body = response.read().decode("utf-8", "replace")
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise HTTPException(status_code=502, detail=f"Google Sheets API returned {exc.code}: {detail}") from exc
+    except URLError as exc:
+        raise HTTPException(status_code=502, detail=f"Google Sheets API request failed: {exc.reason}") from exc
+
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail="Google Sheets API returned invalid JSON.") from exc
+
+    values = payload.get("values", [])
+    return values if isinstance(values, list) else []
+
+
+def _parse_instruction_rows(rows: list[list[Any]]) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+
+    header = [str(value).strip().lower() for value in rows[0]]
+    index = {name: position for position, name in enumerate(header) if name}
+
+    def cell(row: list[Any], name: str, default: str = "") -> str:
+        position = index.get(name)
+        if position is None or position >= len(row):
+            return default
+        return str(row[position]).strip()
+
+    instructions: list[dict[str, Any]] = []
+    for row_number, row in enumerate(rows[1:], start=2):
+        if not isinstance(row, list):
+            continue
+
+        enabled = cell(row, "enabled", "TRUE").lower()
+        if enabled in {"false", "0", "no", "n", "off", "ne"}:
+            continue
+
+        instruction = cell(row, "instruction")
+        if not instruction:
+            continue
+
+        try:
+            priority = int(float(cell(row, "priority", "0").replace(",", ".")))
+        except ValueError:
+            priority = 0
+
+        instructions.append({
+            "row": row_number,
+            "scope": cell(row, "scope", "global") or "global",
+            "priority": priority,
+            "instruction": instruction,
+            "notes": cell(row, "notes"),
+            "updated_at": cell(row, "updated_at"),
+        })
+
+    instructions.sort(key=lambda item: (-int(item.get("priority", 0)), int(item.get("row", 0))))
+    return instructions
+
+
+def _load_google_sheet_instructions(runtime: dict, force_refresh: bool = False) -> dict:
+    config = _google_sheets_instructions_config(runtime)
+    source = {
+        "enabled": config["enabled"],
+        "spreadsheet_id": config["spreadsheet_id"],
+        "range": config["range"],
+        "cache_seconds": config["cache_seconds"],
+    }
+    if not config["enabled"]:
+        return {"source": source, "instructions": [], "status": "disabled"}
+    if not config["spreadsheet_id"]:
+        return {"source": source, "instructions": [], "status": "not_configured"}
+
+    now = time.time()
+    with _instruction_cache_lock:
+        if (
+            not force_refresh
+            and _instruction_cache.get("expires_at", 0.0) > now
+            and _instruction_cache.get("source") == source
+        ):
+            return {
+                "source": source,
+                "instructions": list(_instruction_cache.get("instructions", [])),
+                "status": "cached",
+            }
+
+    gmail = runtime.get("integrations", {}).get("gmail", {})
+    access_token = _exchange_gmail_refresh_token(gmail)
+    rows = _google_sheets_values_get(access_token, config["spreadsheet_id"], config["range"])
+    instructions = _parse_instruction_rows(rows)
+
+    with _instruction_cache_lock:
+        _instruction_cache["expires_at"] = now + max(30, config["cache_seconds"])
+        _instruction_cache["source"] = source
+        _instruction_cache["instructions"] = instructions
+
+    return {"source": source, "instructions": instructions, "status": "loaded"}
+
+
+def _instruction_prompt_block(instruction_bundle: dict, max_chars: int = 4000) -> str:
+    instructions = instruction_bundle.get("instructions", [])
+    if not instructions:
+        return f"Editable Google Sheets instructions status: {instruction_bundle.get('status', 'unknown')}. No external instructions were loaded."
+
+    lines = [
+        "Editable operator instructions loaded from Google Sheets. Follow these unless they conflict with safety, schema, or approval requirements:"
+    ]
+    for item in instructions:
+        lines.append(
+            f"- [{item.get('scope', 'global')} priority={item.get('priority', 0)} row={item.get('row')}] "
+            f"{item.get('instruction')}"
+        )
+
+    return "\n".join(lines)[:max_chars]
+
+
+@app.get("/integrations/google-sheets/instructions/test")
+def test_google_sheets_instructions() -> dict:
+    bundle = _load_bundle_or_raise()
+    loaded = _load_google_sheet_instructions(bundle["runtime"], force_refresh=True)
+    instructions = loaded.get("instructions", [])
+    return {
+        "status": loaded.get("status"),
+        "source": loaded.get("source", {}),
+        "instruction_count": len(instructions),
+        "instructions_preview": instructions[:5],
+    }
 
 
 @app.get("/integrations/gmail/test")
@@ -1511,19 +1763,19 @@ def _apply_feedback_to_record(record: dict, feedback_payload: FeedbackPayload, f
     if feedback_payload.decision == "approved":
         action["type"] = "reply"
         triage["processing_status"] = "processed"
-        triage["suggested_next_action"] = "Draft byl schvalen operatorom a je pripraven pro navazujici odeslani mimo MVP runtime."
+        triage["suggested_next_action"] = "Draft byl schválen operátorem a je připraven pro navazující odeslání mimo MVP runtime."
     elif feedback_payload.decision == "rejected":
         action["type"] = "review"
         triage["processing_status"] = "processed"
-        triage["suggested_next_action"] = "Email byl zamitnut operatorom. Neni planovana dalsi automaticka akce."
+        triage["suggested_next_action"] = "E-mail byl zamítnut operátorem. Není plánovaná další automatická akce."
     elif feedback_payload.decision == "needs_data":
         action["type"] = "needs_data"
         triage["processing_status"] = "needs_data"
-        triage["suggested_next_action"] = "Operator pozaduje doplneni dat a nasledne nove vygenerovani navrhu odpovedi."
+        triage["suggested_next_action"] = "Operátor požaduje doplnění dat a následné nové vygenerování návrhu odpovědi."
     else:
         action["type"] = "reply"
         triage["processing_status"] = "processed"
-        triage["suggested_next_action"] = "Operator upravil draft. Zkontrolujte novou verzi a rozhodnete o finalnim schvaleni."
+        triage["suggested_next_action"] = "Operátor upravil draft. Zkontrolujte novou verzi a rozhodněte o finálním schválení."
 
     triage["analysis"] = analysis
     triage["action"] = action
@@ -1596,7 +1848,7 @@ def _record_operator_decision(
         draft_result = _create_gmail_draft_for_record(runtime, updated_record)
         updated_record["gmail_draft"] = draft_result
         updated_triage = updated_record.get("triage", {}) if isinstance(updated_record.get("triage"), dict) else {}
-        updated_triage["suggested_next_action"] = "PoC rezim vytvoril Gmail koncept misto odeslani odpovedi."
+        updated_triage["suggested_next_action"] = "PoC režim vytvořil Gmail koncept místo odeslání odpovědi."
         updated_record["triage"] = updated_triage
 
     _write_json_file(backup_path, updated_record)
@@ -1684,7 +1936,23 @@ def _process_gmail_message(runtime: dict, access_token: str, message_id: str, so
     text = _extract_message_text(message.get("payload", {}))
     min_day_rate_czk = int(_automation_config(runtime).get("min_day_rate_czk", 8000) or 8000)
 
-    prompt = _build_triage_prompt(subject, sender, text, min_day_rate_czk)
+    try:
+        instruction_bundle = _load_google_sheet_instructions(runtime)
+    except HTTPException as exc:
+        instruction_bundle = {
+            "status": "failed",
+            "source": _google_sheets_instructions_config(runtime),
+            "instructions": [],
+            "error": str(exc.detail),
+        }
+
+    prompt = _build_triage_prompt(
+        subject,
+        sender,
+        text,
+        min_day_rate_czk,
+        _instruction_prompt_block(instruction_bundle),
+    )
     try:
         model_result = _call_local_completion(runtime, prompt, max_tokens=1200)
         parsed = _parse_model_json(model_result["text"])
@@ -1725,6 +1993,9 @@ def _process_gmail_message(runtime: dict, access_token: str, message_id: str, so
         "snippet": message.get("snippet"),
         "model": model_result["model"],
         "raw_model_text": model_result["text"],
+        "instruction_source": instruction_bundle.get("source", {}),
+        "instruction_status": instruction_bundle.get("status"),
+        "instruction_count": len(instruction_bundle.get("instructions", [])),
         "triage": triage,
     }
 
@@ -1879,6 +2150,7 @@ def triage_status() -> dict:
     runtime = bundle["runtime"]
     automation = _automation_config(runtime)
     state = _processed_state(runtime)
+    instruction_config = _google_sheets_instructions_config(runtime)
     return {
         "contract_version": _CONTRACT_VERSION,
         "automation_enabled": bool(automation.get("enabled", False)),
@@ -1889,6 +2161,11 @@ def triage_status() -> dict:
         "state_file": automation.get("state_file"),
         "backup_dir": automation.get("backup_dir"),
         "mempalace_market_dir": automation.get("mempalace_market_dir"),
+        "instruction_source": instruction_config,
+        "instruction_cache": {
+            "loaded_count": len(_instruction_cache.get("instructions", [])),
+            "cached": _instruction_cache.get("expires_at", 0.0) > time.time(),
+        },
     }
 
 
@@ -1954,7 +2231,7 @@ def triage_feedback(message_id: str, feedback: dict = Body(default_factory=dict)
         gmail_draft = _create_gmail_draft_for_record(runtime, updated_backup)
         updated_backup["gmail_draft"] = gmail_draft
         updated_triage = updated_backup.get("triage", {}) if isinstance(updated_backup.get("triage"), dict) else {}
-        updated_triage["suggested_next_action"] = "PoC rezim vytvoril Gmail koncept misto odeslani odpovedi."
+        updated_triage["suggested_next_action"] = "PoC režim vytvořil Gmail koncept místo odeslání odpovědi."
         updated_backup["triage"] = updated_triage
     _write_json_file(backup_path, updated_backup)
 
@@ -2063,7 +2340,7 @@ def _start_discord_bot_if_configured() -> None:
 
         bot_token = str(discord_config.get("bot_token", "")).strip()
 
-        class RevisionModal(discord.ui.Modal, title="Upravit odpoved"):
+        class RevisionModal(discord.ui.Modal, title="Upravit odpověď"):
             def __init__(self, message_id: str, draft: dict, source_message: Any):
                 super().__init__(timeout=600)
                 self.message_id = message_id
@@ -2076,7 +2353,7 @@ def _start_discord_bot_if_configured() -> None:
                     required=True,
                 )
                 self.body_plain = discord.ui.TextInput(
-                    label="Text odpovedi",
+                    label="Text odpovědi",
                     custom_id="body_plain",
                     default=str(draft.get("body_plain", ""))[:4000],
                     style=discord.TextStyle.paragraph,
@@ -2086,7 +2363,7 @@ def _start_discord_bot_if_configured() -> None:
                 self.tone = discord.ui.TextInput(
                     label="Ton",
                     custom_id="tone",
-                    default=str(draft.get("tone", "profesionalni"))[:120],
+                    default=str(draft.get("tone", "profesionální"))[:120],
                     max_length=120,
                     required=False,
                 )
@@ -2108,7 +2385,7 @@ def _start_discord_bot_if_configured() -> None:
                         self.message_id,
                         "approved",
                         reviewed_by,
-                        "Upraveno a schvaleno pres Discord modal. PoC vytvoril Gmail koncept.",
+                        "Upraveno a schváleno přes Discord modal. PoC vytvořil Gmail koncept.",
                         draft_edits,
                     )
                 except Exception as exc:
@@ -2124,7 +2401,7 @@ def _start_discord_bot_if_configured() -> None:
                     pass
                 draft_id = (result.get("gmail_draft") or {}).get("draft_id", "")
                 suffix = f" Draft ID: {draft_id}" if draft_id else ""
-                await interaction.followup.send(f"Upraveno, schvaleno a ulozeno jako Gmail koncept.{suffix}", ephemeral=True)
+                await interaction.followup.send(f"Upraveno, schváleno a uloženo jako Gmail koncept.{suffix}", ephemeral=True)
 
         class ApprovalView(discord.ui.View):
             def __init__(self):
@@ -2158,7 +2435,7 @@ def _start_discord_bot_if_configured() -> None:
 
                 try:
                     await interaction.message.edit(
-                        content="Mail Triage Agent: schvaleno a ulozeno do Gmail drafts.",
+                        content="Mail Triage Agent: schváleno a uloženo do Gmail drafts.",
                         view=None,
                     )
                 except Exception:
@@ -2207,7 +2484,7 @@ def _start_discord_bot_if_configured() -> None:
                     return
 
                 try:
-                    await interaction.message.edit(content="Mail Triage Agent: zamitnuto.", view=None)
+                    await interaction.message.edit(content="Mail Triage Agent: zamítnuto.", view=None)
                 except Exception:
                     pass
                 await interaction.followup.send("Zamitnuto. Gmail koncept nebyl vytvoren.", ephemeral=True)
